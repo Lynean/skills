@@ -1,0 +1,14 @@
+{
+  "id": "rust",
+  "name": "Rust",
+  "extensions": [".rs"],
+  "commentPrefix": "//",
+  "fnPattern": "^[ \\t]*(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+([A-Za-z_]\\w*)\\s*(?:<[^>]*>)?\\s*\\(([^)]*)\\)[^{]*\\{",
+  "mutParamPattern": "&mut\\b",
+  "structPattern": "(?:pub\\s+)?struct\\s+([A-Za-z_]\\w*)\\s*\\{([^}]+)\\}",
+  "highlight": {
+    "ctrl": ["if", "else", "match", "for", "while", "loop", "return", "break", "continue", "use", "await"],
+    "decl": ["fn", "pub", "let", "mut", "const", "static", "struct", "enum", "impl", "trait", "mod", "async", "ref", "move", "self", "Self", "true", "false"],
+    "types": ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32", "f64", "bool", "char", "str", "String", "Vec", "Option", "Result", "Box", "HashMap", "Some", "None", "Ok", "Err"]
+  }
+}

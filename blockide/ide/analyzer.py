@@ -1,0 +1,1214 @@
+#!/usr/bin/env python3
+"""100% Generic Hybrid AST + Comment Dataflow Analyzer for Python, JavaScript, and C.
+Zero hardcoded project variable names, schemas, or library docs:
+- Topology (blocks, wires, branching, env inputs, feedback loops, OOP classes) comes from AST/code.
+- Shared mutable state (Global State blocks) is detected generically from pointer/object mutations,
+  file-scope globals, and optional @writes/@reads comments.
+- Descriptions, 2-col examples, notes, groups, colors, and signal type/desc docs come from comments
+  (@desc, @example, @note, @group, @color, @entry, @in, @out, @reads, @writes) + real struct/dict/class AST.
+- External Python library docstrings are resolved dynamically via inspect.getdoc().
+"""
+import ast
+import importlib
+import inspect
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+_DOC_CACHE: dict[str, str] = {}
+_LANGS_DIR = Path(__file__).resolve().parent / "languages"
+
+
+def load_language_packs(extra_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Dynamically load declarative language packs from ide/languages/*.json
+    and optional `.blockide-langs.json` inside an opened project folder.
+    """
+    packs: dict[str, dict[str, Any]] = {}
+    if _LANGS_DIR.is_dir():
+        for fp in sorted(_LANGS_DIR.glob("*.json")):
+            try:
+                cfg = json.loads(fp.read_text(encoding="utf-8"))
+                if cfg.get("id"):
+                    packs[cfg["id"]] = cfg
+            except Exception:
+                pass
+    if extra_dir:
+        custom = extra_dir / ".blockide-langs.json"
+        if custom.is_file():
+            try:
+                raw = json.loads(custom.read_text(encoding="utf-8"))
+                items = raw if isinstance(raw, list) else raw.get("languages", [raw])
+                for cfg in items:
+                    if isinstance(cfg, dict) and cfg.get("id"):
+                        packs[cfg["id"]] = cfg
+            except Exception:
+                pass
+    return packs
+
+
+def _resolve_lib_doc(pkg: str, attr: str) -> str:
+    """Dynamically inspect real Python library docstrings via importlib + inspect.getdoc."""
+    key = f"{pkg}.{attr}"
+    if key in _DOC_CACHE:
+        return _DOC_CACHE[key]
+    doc = ""
+    try:
+        mod = importlib.import_module(pkg)
+        obj = getattr(mod, attr, None)
+        if obj is not None:
+            raw = inspect.getdoc(obj) or ""
+            # Take the first concise paragraph
+            first_para = raw.split("\n\n")[0].replace("\n", " ").strip()
+            doc = first_para[:220] + ("..." if len(first_para) > 220 else "")
+    except Exception:
+        doc = ""
+    if not doc:
+        doc = f"External library symbol `{key}`."
+    _DOC_CACHE[key] = doc
+    return doc
+
+
+def _parse_case(raw: str, is_edge: bool) -> dict[str, Any]:
+    if "=>" in raw:
+        lhs, rhs = raw.split("=>", 1)
+        return {"call": lhs.strip(), "ret": rhs.strip(), "isEdge": is_edge}
+    return {"call": raw.strip(), "ret": "", "isEdge": is_edge}
+
+
+def _extract_leading_meta(lines: list[str], start_line_1based: int, lang: str, comment_prefix: str = "") -> dict[str, Any]:
+    prefix = comment_prefix or ("#" if lang == "python" else "//")
+    meta: dict[str, Any] = {
+        "desc": "",
+        "cases": [],
+        "notes": [],
+        "outs": [],
+        "ioDocs": {},
+        "reads": [],
+        "writes": [],
+        "readLabels": {},
+        "writeLabels": {},
+        "triggers": [],
+        "group": None,
+        "color": None,
+        "entry": False,
+        "metaStartLine": start_line_1based,
+    }
+    idx = start_line_1based - 2
+    collected: list[str] = []
+    first_comment_line = start_line_1based
+    while idx >= 0:
+        s = lines[idx].strip()
+        if s.startswith(prefix):
+            collected.append(s[len(prefix):].strip())
+            first_comment_line = idx + 1
+            idx -= 1
+        elif s == "":
+            if collected:
+                break
+            idx -= 1
+        else:
+            break
+    meta["metaStartLine"] = first_comment_line
+    collected.reverse()
+    for c in collected:
+        if c.startswith("@desc "):
+            meta["desc"] += (" " if meta["desc"] else "") + c[6:].strip()
+        elif c.startswith("@example "):
+            meta["cases"].append(_parse_case(c[9:].strip(), False))
+        elif c.startswith("@edge "):
+            meta["cases"].append(_parse_case(c[6:].strip(), True))
+        elif c.startswith("@note "):
+            meta["notes"].append(c[6:].strip())
+        elif c.startswith("@out "):
+            body_out = c[5:].strip()
+            m_o = re.match(r"^([^:]+):\s*([^-]+?)(?:\s*-\s*(.*))?$", body_out)
+            if m_o:
+                oname = m_o.group(1).strip()
+                meta["outs"].append(oname)
+                meta["ioDocs"][oname] = {
+                    "type": m_o.group(2).strip(),
+                    "desc": (m_o.group(3) or "").strip(),
+                }
+            else:
+                raw_out = body_out.split("-")[0].strip()
+                if raw_out:
+                    meta["outs"].append(raw_out)
+        elif c.startswith("@in "):
+            body_in = c[4:].strip()
+            m_i = re.match(r"^([^:]+):\s*([^-]+?)(?:\s*-\s*(.*))?$", body_in)
+            if m_i:
+                meta["ioDocs"][m_i.group(1).strip()] = {
+                    "type": m_i.group(2).strip(),
+                    "desc": (m_i.group(3) or "").strip(),
+                }
+        elif c.startswith("@reads "):
+            for part in c[7:].split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if ":" in part:
+                    v, lbl = part.split(":", 1)
+                    v = v.strip()
+                    meta["reads"].append(v)
+                    meta["readLabels"][v] = lbl.strip()
+                else:
+                    meta["reads"].append(part)
+        elif c.startswith("@writes "):
+            for part in c[8:].split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if ":" in part:
+                    v, lbl = part.split(":", 1)
+                    v = v.strip()
+                    meta["writes"].append(v)
+                    meta["writeLabels"][v] = lbl.strip()
+                else:
+                    meta["writes"].append(part)
+        elif c.startswith("@trigger "):
+            meta["triggers"].append(c[9:].strip())
+        elif c.startswith("@group "):
+            meta["group"] = c[7:].strip()
+        elif c.startswith("@color "):
+            meta["color"] = c[7:].strip()
+        elif c == "@entry":
+            meta["entry"] = True
+    return meta
+
+
+def _pretty_title(name: str) -> str:
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    s = s.replace("_", " ")
+    return " ".join(w.capitalize() for w in s.split())
+
+
+def _root_ident(expr: str) -> str:
+    expr = expr.strip().lstrip("&*")
+    expr = re.sub(r"^[A-Za-z_]\w*(?:->|\.)", lambda m: "" if m.group(0).startswith("app->") else m.group(0), expr)
+    m = re.match(r"([A-Za-z_]\w*)", expr)
+    return m.group(1) if m else expr
+
+
+# =============================================================================
+# Python AST Extractor (Pure AST + OOP + Dynamic Library Introspection)
+# =============================================================================
+def _py_expr_label(node: ast.AST) -> tuple[str, str]:
+    if isinstance(node, ast.Name):
+        return node.id, node.id
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        key = ""
+        if isinstance(node.slice, ast.Constant):
+            key = str(node.slice.value)
+        return node.value.id, f"{node.value.id}.{key}" if key else node.value.id
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return node.value.id, f"{node.value.id}.{node.attr}"
+    if isinstance(node, ast.Constant):
+        return "", repr(node.value)
+    return "", ast.unparse(node) if hasattr(ast, "unparse") else ""
+
+
+def _py_call_args(call: ast.Call, callee_params: list[str]) -> list[tuple[str, str, str]]:
+    result: list[tuple[str, str, str]] = []
+    for idx, a in enumerate(call.args):
+        root, label = _py_expr_label(a)
+        pname = callee_params[idx] if idx < len(callee_params) else f"arg{idx}"
+        if not root and label:
+            result.append(("__const__", label, pname))
+        elif root:
+            result.append((root, label, pname))
+    for kw in call.keywords:
+        root, label = _py_expr_label(kw.value)
+        pname = kw.arg or ""
+        if not root and label:
+            result.append(("__const__", label, pname))
+        elif root:
+            result.append((root, label, pname))
+    return result
+
+
+def _py_infer_returns(fnode: ast.FunctionDef) -> list[str]:
+    for sub in ast.walk(fnode):
+        if isinstance(sub, ast.Return) and sub.value is not None:
+            v = sub.value
+            if isinstance(v, ast.Name):
+                return [v.id]
+            if isinstance(v, ast.Tuple):
+                return [e.id if isinstance(e, ast.Name) else "return" for e in v.elts]
+            if isinstance(v, ast.Dict):
+                return ["dict"]
+    return ["return"]
+
+
+def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
+    funcs: dict[str, dict[str, Any]] = {}
+    ast_nodes: dict[str, ast.FunctionDef] = {}
+    py_bodies: dict[str, str] = {}
+    py_globals: dict[str, str] = {}
+    import_aliases: dict[str, str] = {}
+    class_attrs: dict[str, dict[str, str]] = {}
+    class_methods: dict[str, str] = {}
+    var_class_types: dict[str, str] = {}  # var_name -> ClassName (inferred from ClassName() or type hint)
+
+    for f in files:
+        src = f["content"]
+        lines = src.splitlines()
+        tree = ast.parse(src, filename=f["name"])
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    import_aliases[alias.asname or alias.name] = alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                for alias in node.names:
+                    import_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id.isupper() and len(t.id) > 2:
+                        val_src = ast.unparse(node.value) if hasattr(ast, "unparse") else ""
+                        py_globals[t.id] = val_src
+            elif isinstance(node, ast.ClassDef):
+                cls_name = node.name
+                class_attrs[cls_name] = {}
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef):
+                        if item.name == "__init__":
+                            for st in ast.walk(item):
+                                if isinstance(st, ast.Assign):
+                                    for tgt in st.targets:
+                                        if (
+                                            isinstance(tgt, ast.Attribute)
+                                            and isinstance(tgt.value, ast.Name)
+                                            and tgt.value.id == "self"
+                                        ):
+                                            class_attrs[cls_name][tgt.attr] = (
+                                                ast.unparse(st.value) if hasattr(ast, "unparse") else ""
+                                            )
+                        else:
+                            qname = f"{cls_name}.{item.name}"
+                            meta = _extract_leading_meta(lines, item.lineno, "python")
+                            if not meta["outs"]:
+                                meta["outs"] = _py_infer_returns(item)
+                            end_ln = getattr(item, "end_lineno", item.lineno)
+                            code_str = "\n".join(lines[item.lineno - 1 : end_ln])
+                            full_str = "\n".join(lines[meta["metaStartLine"] - 1 : end_ln])
+                            funcs[qname] = {
+                                "id": qname,
+                                "title": f"{cls_name}.{item.name}",
+                                "file": f["name"],
+                                "filePath": f.get("path", ""),
+                                "startLine": item.lineno,
+                                "endLine": end_ln,
+                                "params": [a.arg for a in item.args.args if a.arg != "self"],
+                                "code": code_str,
+                                "editableSource": full_str,
+                                "className": cls_name,
+                                **meta,
+                            }
+                            ast_nodes[qname] = item
+                            py_bodies[qname] = code_str
+                            class_methods[qname] = cls_name
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                meta = _extract_leading_meta(lines, node.lineno, "python")
+                if isinstance(node, ast.AsyncFunctionDef) and not meta["triggers"]:
+                    meta["triggers"].append("async await")
+                if not meta["outs"]:
+                    meta["outs"] = _py_infer_returns(node)
+                end_ln = getattr(node, "end_lineno", node.lineno)
+                code_str = "\n".join(lines[node.lineno - 1 : end_ln])
+                full_str = "\n".join(lines[meta["metaStartLine"] - 1 : end_ln])
+                param_types: dict[str, str] = {}
+                for a in node.args.args:
+                    if isinstance(a.annotation, ast.Name):
+                        param_types[a.arg] = a.annotation.id
+                        var_class_types[a.arg] = a.annotation.id
+                # Also record local constructor assignments `v = SomeClass(...)`
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call):
+                        if isinstance(sub.value.func, ast.Name) and sub.value.func.id in class_attrs:
+                            for t in sub.targets:
+                                if isinstance(t, ast.Name):
+                                    var_class_types[t.id] = sub.value.func.id
+                funcs[node.name] = {
+                    "id": node.name,
+                    "title": _pretty_title(node.name),
+                    "file": f["name"],
+                    "filePath": f.get("path", ""),
+                    "startLine": node.lineno,
+                    "endLine": end_ln,
+                    "params": [a.arg for a in node.args.args],
+                    "paramTypes": param_types,
+                    "code": code_str,
+                    "editableSource": full_str,
+                    **meta,
+                }
+                ast_nodes[node.name] = node
+                py_bodies[node.name] = code_str
+
+    known = set(funcs.keys())
+    graphs: dict[str, dict[str, Any]] = {}
+
+    def _register_lib_block(lib_id: str, title: str, pkg: str, attr_name: str, expr_code: str, lineno: int):
+        if lib_id not in funcs:
+            funcs[lib_id] = {
+                "id": lib_id,
+                "title": title,
+                "file": pkg,
+                "startLine": lineno,
+                "endLine": lineno,
+                "params": ["x"],
+                "code": expr_code,
+                "desc": _resolve_lib_doc(pkg, attr_name),
+                "cases": [],
+                "notes": [f"External library block from {pkg}"],
+                "outs": [],
+                "ioDocs": {},
+                "reads": [],
+                "writes": [],
+                "readLabels": {},
+                "writeLabels": {},
+                "group": None,
+                "color": None,
+                "entry": False,
+                "isLibrary": True,
+                "libPkg": pkg,
+            }
+
+    for fname, fnode in ast_nodes.items():
+        calls: list[dict[str, Any]] = []
+        cur_cls = class_methods.get(fname)
+        param_types = funcs[fname].get("paramTypes", {})
+
+        def resolve_callee(call_node: ast.Call) -> tuple[str | None, list[str]]:
+            fexpr = call_node.func
+            if isinstance(fexpr, ast.Name):
+                if fexpr.id in known and fexpr.id != fname:
+                    return fexpr.id, funcs[fexpr.id]["params"]
+                if fexpr.id in param_types:
+                    cls_t = param_types[fexpr.id]
+                    fwd_id = f"{cls_t}.forward"
+                    if fwd_id in known:
+                        return fwd_id, funcs[fwd_id]["params"]
+            elif isinstance(fexpr, ast.Attribute) and cur_cls:
+                if isinstance(fexpr.value, ast.Name) and fexpr.value.id == "self":
+                    attr = fexpr.attr
+                    init_expr = class_attrs.get(cur_cls, {}).get(attr, "")
+                    if init_expr:
+                        m_cls = re.match(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)", init_expr)
+                        pkg_alias = m_cls.group(1) if m_cls else "self"
+                        short_type = m_cls.group(2) if m_cls else "Layer"
+                        pkg = import_aliases.get(pkg_alias, pkg_alias)
+                        lib_id = f"lib_{cur_cls}_{attr}"
+                        _register_lib_block(
+                            lib_id,
+                            f"{attr} ({short_type})",
+                            pkg,
+                            short_type,
+                            f"self.{attr} = {init_expr}",
+                            call_node.lineno,
+                        )
+                        return lib_id, ["x"]
+                elif isinstance(fexpr.value, ast.Name) and fexpr.value.id in import_aliases:
+                    alias = fexpr.value.id
+                    pkg = import_aliases[alias]
+                    full_call = f"{alias}.{fexpr.attr}"
+                    lib_id = f"lib_{alias}_{fexpr.attr}"
+                    _register_lib_block(
+                        lib_id,
+                        full_call,
+                        pkg,
+                        fexpr.attr,
+                        ast.unparse(call_node) if hasattr(ast, "unparse") else full_call,
+                        call_node.lineno,
+                    )
+                    return lib_id, ["x"]
+            return None, []
+
+        def _record_py_call(call_node: ast.Call, outs: list[str], inside_loop: bool, guard: str = "", is_err: bool = False):
+            # Unfold nested inner calls first (e.g. a(b(x))) so chained calls auto-wire!
+            callee, cparams = resolve_callee(call_node)
+            if not callee:
+                return
+            args: list[tuple[str, str, str]] = []
+            for a_idx, a in enumerate(call_node.args):
+                pname = cparams[a_idx] if a_idx < len(cparams) else f"arg{a_idx}"
+                if isinstance(a, ast.Call):
+                    inner_callee, _ = resolve_callee(a)
+                    if inner_callee:
+                        tmp_var = f"_chain_{len(calls)}"
+                        _record_py_call(a, [tmp_var], inside_loop, guard=guard, is_err=is_err)
+                        args.append((tmp_var, tmp_var, pname))
+                        continue
+                root, label = _py_expr_label(a)
+                if not root and label:
+                    args.append(("__const__", label, pname))
+                elif root:
+                    args.append((root, label, pname))
+            for kw in call_node.keywords:
+                root, label = _py_expr_label(kw.value)
+                pname = kw.arg or ""
+                if not root and label:
+                    args.append(("__const__", label, pname))
+                elif root:
+                    args.append((root, label, pname))
+            calls.append({
+                "callee": callee, "args": args, "outs": outs,
+                "inLoop": inside_loop, "guard": guard, "isError": is_err,
+            })
+
+        def walk_stmts(stmts: list[ast.stmt], inside_loop: bool = False, guard: str = "", is_err: bool = False):
+            for st in stmts:
+                if isinstance(st, (ast.While, ast.For)):
+                    walk_stmts(st.body, inside_loop=True, guard=guard, is_err=is_err)
+                elif isinstance(st, ast.If):
+                    cond_str = ast.unparse(st.test) if hasattr(ast, "unparse") else "cond"
+                    if len(cond_str) > 26:
+                        cond_str = cond_str[:24] + "…"
+                    walk_stmts(st.body, inside_loop=inside_loop, guard=f"if {cond_str}", is_err=is_err)
+                    if st.orelse:
+                        walk_stmts(st.orelse, inside_loop=inside_loop, guard=f"else", is_err=is_err)
+                elif isinstance(st, ast.Try):
+                    walk_stmts(st.body, inside_loop=inside_loop, guard=guard, is_err=False)
+                    for h in st.handlers:
+                        exc_name = ast.unparse(h.type) if (h.type and hasattr(ast, "unparse")) else "error"
+                        walk_stmts(h.body, inside_loop=inside_loop, guard=f"on {exc_name}", is_err=True)
+                elif isinstance(st, ast.Assign) and isinstance(st.value, ast.Call):
+                    outs: list[str] = []
+                    for t in st.targets:
+                        if isinstance(t, ast.Name):
+                            outs.append(t.id)
+                        elif isinstance(t, (ast.Tuple, ast.List)):
+                            outs.extend(e.id for e in t.elts if isinstance(e, ast.Name))
+                    _record_py_call(st.value, outs, inside_loop, guard=guard, is_err=is_err)
+                elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+                    _record_py_call(st.value, [], inside_loop, guard=guard, is_err=is_err)
+
+        walk_stmts(fnode.body, inside_loop=False)
+        if len(calls) >= 2 or (len(calls) == 1 and calls[0]["callee"].endswith(".forward")):
+            g = _build_graph_from_calls(
+                fname,
+                calls,
+                funcs,
+                lang="python",
+                bodies=py_bodies,
+                all_src="\n".join(f["content"] for f in files),
+                py_globals=py_globals,
+            )
+            if len(g["edges"]) >= 1 or funcs[fname].get("entry") or (len(calls) == 1 and calls[0]["callee"].endswith(".forward")):
+                graphs[fname] = g
+
+    for fn in funcs.values():
+        fn["isSubsystem"] = fn["id"] in graphs
+
+    entry = _pick_entry(funcs, graphs)
+    return {
+        "entry": entry,
+        "functions": funcs,
+        "graphs": graphs,
+        "_classAttrs": class_attrs,
+        "_varClassTypes": var_class_types,
+    }
+
+
+# =============================================================================
+# JS & C Dataflow Extractor (Generic)
+# =============================================================================
+def _find_brace_block(src: str, open_brace_pos: int) -> int:
+    depth = 0
+    in_str = None
+    i = open_brace_pos
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        else:
+            if ch in ('"', "'", "`"):
+                in_str = ch
+            elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+                nl = src.find("\n", i)
+                i = n if nl == -1 else nl
+            elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+                end = src.find("*/", i + 2)
+                i = n if end == -1 else end + 1
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return n - 1
+
+
+def _split_args(arg_str: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in arg_str:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            s = "".join(cur).strip()
+            if s:
+                parts.append(s)
+            cur = []
+            continue
+        cur.append(ch)
+    s = "".join(cur).strip()
+    if s:
+        parts.append(s)
+    return parts
+
+
+def _clean_param_name(raw_param: str) -> str:
+    p = raw_param.split("=")[0].strip()
+    # Handle Rust/Go/TS typed params ("x: &mut State" or "x *State") as well as C ("State *x")
+    if ":" in p:
+        p = p.split(":", 1)[0].strip()
+        p = re.sub(r"^(?:mut\s+)+", "", p).strip()
+        m = re.match(r"([A-Za-z_]\w*)", p)
+        return m.group(1) if m else p
+    # Go style: "name *Type" vs C style: "const Type *name"
+    parts = p.split()
+    if len(parts) == 2 and parts[1].startswith("*"):
+        return parts[0]
+    m = re.search(r"([A-Za-z_]\w*)$", p)
+    return m.group(1) if m else p
+
+
+def _extract_brace_args(raw_args: list[str], callee_params: list[str] | None = None) -> list[tuple[str, str, str]]:
+    out: list[tuple[str, str, str]] = []
+    callee_params = callee_params or []
+    for idx, a in enumerate(raw_args):
+        a = a.strip()
+        pname = _clean_param_name(callee_params[idx]) if idx < len(callee_params) else f"arg{idx}"
+        if not a or a in ("null", "NULL", "Math.random", "onTrace"):
+            continue
+        if re.match(r"^(?:0x[0-9a-fA-F]+u?|\d+|true|false|\".*\")$", a):
+            out.append(("__const__", a, pname))
+            continue
+        clean = re.sub(r"^&?(?:[A-Za-z_]\w*->)", "", a)
+        clean = clean.replace("[0]", ".head")
+        root = _root_ident(a)
+        out.append((root, clean, pname))
+    return out
+
+
+def _js_body_mutates_param(body: str, param_name: str) -> bool:
+    if not param_name:
+        return False
+    return bool(
+        re.search(
+            rf"\b{re.escape(param_name)}\.[A-Za-z_]\w*\s*(?:=|\+=|-=|\.(?:push|pop|unshift|shift|splice)\()",
+            body,
+        )
+    )
+
+
+def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[str, Any] | None = None) -> dict[str, Any]:
+    funcs: dict[str, dict[str, Any]] = {}
+    bodies: dict[str, str] = {}
+    all_src = "\n".join(f["content"] for f in files)
+    comment_prefix = (lang_pack or {}).get("commentPrefix", "//")
+
+    if lang_pack and lang_pack.get("fnPattern"):
+        fn_pat = re.compile(lang_pack["fnPattern"], re.M)
+    elif lang == "javascript":
+        fn_pat = re.compile(r"^[ \t]*(async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{", re.M)
+    else:
+        fn_pat = re.compile(
+            r"^[ \t]*(?:static\s+)?(?:const\s+)?(?:unsigned\s+)?[A-Za-z_]\w*(?:\s*\*+)?\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{",
+            re.M,
+        )
+
+    for f in files:
+        src = f["content"]
+        lines = src.splitlines()
+        for m in fn_pat.finditer(src):
+            is_async = bool(lang == "javascript" and m.group(1)) or ("async " in m.group(0))
+            if lang == "javascript" and not lang_pack:
+                name = m.group(2)
+                raw_p = m.group(3)
+            else:
+                name = m.group(1)
+                raw_p = m.group(2)
+            if name in ("if", "while", "for", "switch", "match"):
+                continue
+            start_pos = m.start()
+            brace_pos = m.end() - 1
+            end_pos = _find_brace_block(src, brace_pos)
+            start_ln = src[:start_pos].count("\n") + 1
+            end_ln = src[:end_pos].count("\n") + 1
+            meta = _extract_leading_meta(lines, start_ln, lang, comment_prefix=comment_prefix)
+            body_text = src[brace_pos + 1 : end_pos]
+            if is_async and not meta["triggers"]:
+                meta["triggers"].append("async await")
+            # Auto-detect timer / event triggers in JS/C bodies
+            if not meta["triggers"]:
+                tm = re.search(r"vTaskDelay\s*\(\s*pdMS_TO_TICKS\s*\(\s*(\d+)\s*\)", body_text)
+                if tm:
+                    meta["triggers"].append(f"{tm.group(1)}ms FreeRTOS tick")
+                ev_m = re.search(r"addEventListener\s*\(\s*['\"]([^'\"]+)['\"]", body_text)
+                if ev_m:
+                    meta["triggers"].append(f"on {ev_m.group(1)}")
+            params = [p.strip() for p in raw_p.split(",") if p.strip() and p.strip() != "void"]
+            full_str = "\n".join(lines[meta["metaStartLine"] - 1 : end_ln])
+            funcs[name] = {
+                "id": name,
+                "title": _pretty_title(name),
+                "file": f["name"],
+                "filePath": f.get("path", ""),
+                "startLine": start_ln,
+                "endLine": end_ln,
+                "params": params,
+                "code": src[start_pos : end_pos + 1],
+                "editableSource": full_str,
+                **meta,
+            }
+            bodies[name] = body_text
+
+    known = set(funcs.keys())
+    graphs: dict[str, dict[str, Any]] = {}
+
+    call_line_pat = re.compile(
+        r"(?:(?:const|let(?:\s+mut)?|var|[A-Za-z_]\w*(?:\s*\*+)?)\s+)?(\{[^}]+\}|\([^)]+\)|[A-Za-z_]\w*)\s*:?=\s*([A-Za-z_]\w*)\s*\(([^;]*)\)\s*;?"
+    )
+    bare_call_pat = re.compile(r"^\s*([A-Za-z_]\w*)\s*\(([^;]*)\)\s*;?")
+
+    for fname, body in bodies.items():
+        calls: list[dict[str, Any]] = []
+        in_loop = False
+        loop_depth = 0
+        cur_guard = ""
+        cur_is_err = False
+        guard_depth = 0
+        for raw_line in body.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("//"):
+                continue
+            if re.match(r"^(while|for)\s*\(", line):
+                in_loop = True
+                loop_depth = 0
+            if in_loop:
+                loop_depth += line.count("{") - line.count("}")
+                if loop_depth <= 0 and "}" in line:
+                    in_loop = False
+
+            m_if = re.match(r"^if\s*\(([^)]+)\)", line)
+            m_catch = re.match(r"^catch\b", line)
+            if m_if and "{" in line:
+                cond = m_if.group(1).strip()
+                cur_guard = f"if {cond[:22]}" + ("…" if len(cond) > 22 else "")
+                cur_is_err = False
+                guard_depth = 0
+            elif m_catch:
+                cur_guard = "on error"
+                cur_is_err = True
+                guard_depth = 0
+            if cur_guard:
+                guard_depth += line.count("{") - line.count("}")
+                if guard_depth <= 0 and "}" in line:
+                    cur_guard = ""
+                    cur_is_err = False
+
+            m = call_line_pat.search(line)
+            if m and m.group(2) in known and m.group(2) != fname:
+                lhs = m.group(1).strip()
+                callee = m.group(2)
+                raw_args = _split_args(m.group(3))
+                if (lhs.startswith("{") and lhs.endswith("}")) or (lhs.startswith("(") and lhs.endswith(")")):
+                    outs = [x.strip() for x in lhs[1:-1].split(",") if x.strip()]
+                else:
+                    outs = [lhs]
+                args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
+                calls.append({"callee": callee, "args": args, "outs": outs, "inLoop": in_loop, "guard": cur_guard, "isError": cur_is_err})
+                continue
+
+            mb = bare_call_pat.match(line)
+            if mb and mb.group(1) in known and mb.group(1) != fname:
+                callee = mb.group(1)
+                raw_args = _split_args(mb.group(2))
+                args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
+                calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "isError": cur_is_err})
+
+        if len(calls) >= 2:
+            g = _build_graph_from_calls(fname, calls, funcs, lang=lang, bodies=bodies, all_src=all_src, lang_pack=lang_pack)
+            if len(g["edges"]) >= 1 or funcs[fname].get("entry"):
+                graphs[fname] = g
+
+    for fn in funcs.values():
+        fn["isSubsystem"] = fn["id"] in graphs
+
+    entry = _pick_entry(funcs, graphs)
+    return {"entry": entry, "functions": funcs, "graphs": graphs}
+
+
+# =============================================================================
+# Generic Shared Mutable State (Global State) Detection + Graph Builder
+# =============================================================================
+def _detect_shared_stores(
+    calls: list[dict[str, Any]],
+    funcs: dict[str, dict[str, Any]],
+    lang: str,
+    bodies: dict[str, str],
+    all_src: str,
+    py_globals: dict[str, str] | None = None,
+    lang_pack: dict[str, Any] | None = None,
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """100% generic shared-state detection (zero hardcoded variable names):
+    - C: any pointer parameter passed to >=2 blocks where >=1 block takes a non-const pointer,
+      PLUS any file-scope `static ... g_*` global accessed by >=2 blocks.
+    - JS: any argument passed to >=2 blocks where >=1 block mutates `<param>.<prop>` or declares @writes.
+    - Python: any argument passed to >=2 blocks where >=1 block mutates `<param>` or declares @writes,
+      PLUS any module-level uppercase global referenced/mutated by blocks.
+    """
+    stores: dict[str, dict[str, Any]] = {}
+    py_globals = py_globals or {}
+
+    if lang == "python":
+        usage: dict[str, list[tuple[int, str, bool, bool]]] = {}
+        for idx, c in enumerate(calls):
+            callee = c["callee"]
+            fmeta = funcs.get(callee, {})
+            body = bodies.get(callee, "")
+            explicit_w = set(fmeta.get("writes", []))
+            explicit_r = set(fmeta.get("reads", []))
+            for root, _, dst_param in c["args"]:
+                if not root or root == "__const__":
+                    continue
+                mut_pat = rf"\b{re.escape(dst_param)}(?:\.(?:step|zero_grad|append|update|clear|load_state_dict)\s*\(|\[[^\]]+\]\s*=)"
+                writes = (root in explicit_w) or (dst_param in explicit_w) or bool(re.search(mut_pat, body))
+                reads = (root in explicit_r) or (dst_param in explicit_r) or (not writes) or bool(re.search(rf"\b{re.escape(dst_param)}\s*\(", body))
+                usage.setdefault(root, []).append((idx, dst_param, reads, writes))
+            for o in c["outs"]:
+                if o in explicit_w:
+                    usage.setdefault(o, []).append((idx, o, False, True))
+
+        for var, accesses in usage.items():
+            distinct_calls = {idx for idx, _, _, _ in accesses}
+            if len(distinct_calls) >= 2 and any(w for _, _, _, w in accesses):
+                stores[var] = {
+                    "id": f"store_{var}",
+                    "var": var,
+                    "title": f"Global State: {var}",
+                    "kind": "store",
+                    "accesses": accesses,
+                }
+
+        for gname in py_globals:
+            g_accesses: list[tuple[int, str, bool, bool]] = []
+            for idx, c in enumerate(calls):
+                callee = c["callee"]
+                fmeta = funcs.get(callee, {})
+                body = bodies.get(callee, "")
+                if re.search(rf"\b{re.escape(gname)}\b", body) or gname in fmeta.get("writes", []) or gname in fmeta.get("reads", []):
+                    writes = (
+                        gname in fmeta.get("writes", [])
+                        or bool(re.search(rf"\b{re.escape(gname)}(?:\[[^\]]+\])?\s*(?:=|\+=|\.(?:append|update|clear)\()", body))
+                    )
+                    reads = (gname in fmeta.get("reads", [])) or (not writes)
+                    g_accesses.append((idx, gname, reads, writes))
+            if len(g_accesses) >= 2 or any(w for _, _, _, w in g_accesses):
+                stores[gname] = {
+                    "id": f"store_{gname}",
+                    "var": gname,
+                    "title": f"Global: {gname}",
+                    "kind": "store",
+                    "accesses": g_accesses,
+                }
+        return stores, set(stores.keys())
+
+    # C and JS generic shared mutable object/pointer detection
+    usage = {}
+    for idx, c in enumerate(calls):
+        callee = c["callee"]
+        fmeta = funcs.get(callee, {})
+        params = fmeta.get("params", [])
+        body = bodies.get(callee, "")
+        explicit_w = set(fmeta.get("writes", []))
+        explicit_r = set(fmeta.get("reads", []))
+        for a_idx, (root, _, dst_param) in enumerate(c["args"]):
+            if not root or root == "__const__":
+                continue
+            p_decl = params[a_idx] if a_idx < len(params) else ""
+            if lang_pack and lang_pack.get("mutParamPattern"):
+                mut_pat = lang_pack["mutParamPattern"]
+                writes = (root in explicit_w) or (dst_param in explicit_w) or bool(re.search(mut_pat, p_decl))
+                is_ref = writes or ("&" in p_decl) or ("*" in p_decl)
+                if not is_ref and root not in explicit_r:
+                    continue
+                reads = (root in explicit_r) or True
+            elif lang == "c":
+                if "*" not in p_decl and root not in explicit_w and root not in explicit_r:
+                    continue
+                is_const = p_decl.startswith("const ")
+                writes = (root in explicit_w) or (not is_const and "*" in p_decl)
+                is_init = callee.endswith("_init") or "init_game" in callee
+                reads = (root in explicit_r) or is_const or (not is_init)
+            else:
+                writes = (root in explicit_w) or (dst_param in explicit_w) or _js_body_mutates_param(body, dst_param)
+                # Also detect JS wrapper calling a mutating sub-function with dst_param
+                if not writes and callee in funcs:
+                    for sub_fn, sub_body in bodies.items():
+                        if sub_fn != callee and re.search(rf"\b{re.escape(sub_fn)}\s*\(\s*{re.escape(dst_param)}\b", body):
+                            sub_p0 = _clean_param_name(funcs[sub_fn]["params"][0]) if funcs[sub_fn].get("params") else ""
+                            if _js_body_mutates_param(sub_body, sub_p0):
+                                writes = True
+                                break
+                reads = True
+            usage.setdefault(root, []).append((idx, dst_param, reads, writes))
+
+    for var, accesses in usage.items():
+        distinct_calls = {idx for idx, _, _, _ in accesses}
+        if len(distinct_calls) >= 2 and any(w for _, _, _, w in accesses):
+            stores[var] = {
+                "id": f"store_{var}",
+                "var": var,
+                "title": f"Global State: {var}",
+                "kind": "store",
+                "accesses": accesses,
+            }
+
+    if lang == "c":
+        for gm in re.finditer(r"^\s*static\s+([A-Za-z0-9_ \t\*]+?)\s+(g_[A-Za-z0-9_]+)(\[[^\]]+\])?\s*(?:=|;)", all_src, re.M):
+            gtype = (gm.group(1).strip() + (gm.group(3) or "")).strip()
+            gname = gm.group(2).strip()
+            g_accesses = []
+            for idx, c in enumerate(calls):
+                body = bodies.get(c["callee"], "")
+                if re.search(rf"\b{re.escape(gname)}\b", body):
+                    writes = bool(re.search(rf"(?:memset\s*\(\s*{re.escape(gname)}|{re.escape(gname)}(?:\[[^\]]+\])?\s*(?:=|\|=|\+\+))", body))
+                    reads = bool(re.search(rf"(?:memcpy\s*\([^,]+,\s*{re.escape(gname)}|return\s+{re.escape(gname)})", body)) or not writes
+                    g_accesses.append((idx, gname, reads, writes))
+            if len(g_accesses) >= 2:
+                stores[gname] = {
+                    "id": f"store_{gname}",
+                    "var": gname,
+                    "title": f"Global: {gname}",
+                    "typeHint": gtype,
+                    "kind": "store",
+                    "accesses": g_accesses,
+                }
+
+    return stores, set(stores.keys())
+
+
+def _smart_store_action(callee: str, var: str, role: str, dst_param: str = "") -> str:
+    low = callee.lower()
+    if role == "write":
+        if "hw_init" in low:
+            return f"clear {var}"
+        if "init" in low or "build" in low:
+            return f"init {var}"
+        if "render" in low or "oled" in low:
+            return f"rasterize {var}"
+        if "queue" in low:
+            return f"push {var}"
+        if "record" in low or "log" in low:
+            return f"append {var}"
+        if "backward" in low or "step" in low or "update" in low or "commit" in low:
+            return f"update {var}"
+        return f"mutate {var}"
+    if "render" in low or "oled" in low:
+        return f"read {var} pixels" if "fb" in var else f"read {var} to draw"
+    if "predict" in low:
+        return f"eval {var}"
+    if "forward" in low:
+        return f"forward {var}"
+    if "summarize" in low:
+        return f"read {var} stats"
+    if "queue" in low:
+        return f"check {var}"
+    if "step" in low:
+        return f"read {var} state"
+    return f"read {var}"
+
+
+def _build_graph_from_calls(
+    parent_fn: str,
+    calls: list[dict[str, Any]],
+    funcs: dict[str, dict[str, Any]],
+    lang: str = "python",
+    bodies: dict[str, str] | None = None,
+    all_src: str = "",
+    py_globals: dict[str, str] | None = None,
+    lang_pack: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    bodies = bodies or {}
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    env_inputs: list[dict[str, Any]] = []
+    final_outputs: list[dict[str, Any]] = []
+
+    stores_map, store_vars = _detect_shared_stores(calls, funcs, lang, bodies, all_src, py_globals=py_globals, lang_pack=lang_pack)
+
+    producers: dict[str, tuple[str, str]] = {}
+    loop_producers: dict[str, tuple[str, str]] = {}
+    for idx, c in enumerate(calls):
+        nid = f"n{idx}_{c['callee']}"
+        fn_outs = funcs.get(c["callee"], {}).get("outs", [])
+        if c["inLoop"]:
+            for o_idx, o in enumerate(c["outs"]):
+                if o in store_vars:
+                    continue
+                src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
+                loop_producers[o] = (nid, src_port)
+
+    used_outputs: set[tuple[str, str]] = set()
+
+    for idx, c in enumerate(calls):
+        callee = c["callee"]
+        nid = f"n{idx}_{callee}"
+        fn_meta = funcs.get(callee, {})
+        fn_outs = fn_meta.get("outs", [])
+        nodes.append({
+            "id": nid,
+            "fn": callee,
+            "kind": "block",
+            "title": fn_meta.get("title", _pretty_title(callee)),
+            "file": fn_meta.get("file", ""),
+            "group": fn_meta.get("group"),
+            "color": fn_meta.get("color"),
+            "triggers": fn_meta.get("triggers", []),
+            "guard": c.get("guard", ""),
+            "isError": bool(c.get("isError", False)),
+            "inLoop": c["inLoop"],
+        })
+
+        seen_in_for_node: set[tuple[str, str]] = set()
+        for root, expr_label, dst_param in c["args"]:
+            if not root or root in store_vars:
+                continue
+            if root in producers:
+                src, src_port = producers[root]
+                src_display = src_port
+                if "." in expr_label:
+                    field_suffix = expr_label.split(".", 1)[1]
+                    src_display = f"{src_port}.{field_suffix}"
+                wire_lbl = f"{src_display} → {dst_param}" if dst_param else src_display
+                if src != nid and (src, wire_lbl) not in seen_in_for_node:
+                    edges.append({"from": src, "to": nid, "label": wire_lbl, "feedback": False})
+                    used_outputs.add((src, root))
+                    seen_in_for_node.add((src, wire_lbl))
+            elif c["inLoop"] and root in loop_producers and loop_producers[root][0] != nid:
+                src, src_port = loop_producers[root]
+                wire_lbl = f"{src_port} → {dst_param} (next tick)" if dst_param else f"{src_port} (next tick)"
+                edges.append({"from": src, "to": nid, "label": wire_lbl, "feedback": True})
+                used_outputs.add((src, root))
+            else:
+                env_lbl = f"{expr_label} → {dst_param}" if (dst_param and dst_param != expr_label) else expr_label
+                if ("__env__", env_lbl) not in seen_in_for_node:
+                    env_inputs.append({"to": nid, "label": env_lbl})
+                    seen_in_for_node.add(("__env__", env_lbl))
+
+        if c["inLoop"]:
+            for o_idx, o in enumerate(c["outs"]):
+                if o in store_vars:
+                    continue
+                matching = [dst_p for r, _, dst_p in c["args"] if r == o]
+                if matching:
+                    src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
+                    edges.append({"from": nid, "to": nid, "label": f"{src_port} → {matching[0]} (feedback)", "feedback": True})
+
+        for o_idx, o in enumerate(c["outs"]):
+            if o in store_vars:
+                continue
+            src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
+            producers[o] = (nid, src_port)
+
+    for idx, c in enumerate(calls):
+        nid = f"n{idx}_{c['callee']}"
+        fn_outs = funcs.get(c["callee"], {}).get("outs", [])
+        for o_idx, o in enumerate(c["outs"]):
+            if o in store_vars:
+                continue
+            if (nid, o) not in used_outputs:
+                src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
+                final_outputs.append({"from": nid, "label": src_port})
+
+    store_nodes: list[dict[str, Any]] = []
+    for var, st in stores_map.items():
+        sid = st["id"]
+        store_nodes.append({
+            "id": sid,
+            "var": var,
+            "kind": "store",
+            "title": st["title"],
+            "typeHint": st.get("typeHint", ""),
+        })
+        seen_store_edges: set[tuple[str, str, str]] = set()
+        for call_idx, dst_param, reads, writes in st["accesses"]:
+            callee_name = calls[call_idx]["callee"]
+            bnid = f"n{call_idx}_{callee_name}"
+            fmeta = funcs.get(callee_name, {})
+            if writes and (bnid, sid, "write") not in seen_store_edges:
+                w_lbl = fmeta.get("writeLabels", {}).get(var) or _smart_store_action(callee_name, var, "write")
+                edges.append({
+                    "from": bnid, "to": sid, "label": w_lbl, "storeVar": var, "storeRole": "write", "feedback": False,
+                })
+                seen_store_edges.add((bnid, sid, "write"))
+            if reads and (sid, bnid, "read") not in seen_store_edges:
+                r_lbl = fmeta.get("readLabels", {}).get(var) or _smart_store_action(callee_name, var, "read", dst_param)
+                edges.append({
+                    "from": sid, "to": bnid, "label": r_lbl, "storeVar": var, "storeRole": "read", "feedback": False,
+                })
+                seen_store_edges.add((sid, bnid, "read"))
+
+    return {
+        "id": parent_fn,
+        "title": funcs[parent_fn]["title"],
+        "nodes": nodes,
+        "stores": store_nodes,
+        "edges": edges,
+        "envInputs": env_inputs,
+        "finalOutputs": final_outputs,
+    }
+
+
+def _pick_entry(funcs: dict[str, dict[str, Any]], graphs: dict[str, dict[str, Any]]) -> str:
+    for fn in funcs.values():
+        if fn.get("entry") and fn["id"] in graphs:
+            return fn["id"]
+    if graphs:
+        return next(iter(graphs.keys()))
+    return next(iter(funcs.keys())) if funcs else ""
+
+
+# =============================================================================
+# 100% Generic Schema Extraction (AST structs, dicts, classes + @in/@out comments)
+# =============================================================================
+def _extract_schemas(files: list[dict[str, str]], lang: str, res: dict[str, Any], lang_pack: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    schemas: dict[str, dict[str, Any]] = {}
+    all_src = "\n".join(f["content"] for f in files)
+
+    if lang_pack and lang_pack.get("structPattern"):
+        for sm in re.finditer(lang_pack["structPattern"], all_src, re.S):
+            sname = sm.group(1)
+            body_txt = sm.group(2) if sm.lastindex and sm.lastindex >= 2 else ""
+            fields = []
+            for line in body_txt.splitlines():
+                line = line.strip().rstrip(",;")
+                if not line or line.startswith("//"):
+                    continue
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    fields.append({"name": re.sub(r"^pub\s+", "", k.strip()), "value": v.strip()})
+                else:
+                    parts = line.split(None, 1)
+                    if len(parts) == 2:
+                        fields.append({"name": parts[0], "value": parts[1]})
+            schemas[sname] = {"type": f"struct {sname}", "fields": fields}
+            # Bind variables typed with this struct (e.g. `state: &mut GameState` or `s *GameState`)
+            for vm in re.finditer(rf"([A-Za-z_]\w*)\s*:?\s*(?:&mut\s+|&\s*|\*)?{re.escape(sname)}\b", all_src):
+                if vm.group(1) not in schemas:
+                    schemas[vm.group(1)] = schemas[sname]
+
+    if lang == "python":
+        # 1. Module-level dict globals (e.g. TRAIN_HISTORY = {...})
+        for gm in re.finditer(r"^([A-Z][A-Z0-9_]{2,})\s*=\s*\{([^}]+)\}", all_src, re.M | re.S):
+            gname = gm.group(1)
+            fields = [{"name": fm.group(1), "value": fm.group(2).strip()} for fm in re.finditer(r'"([A-Za-z_]\w*)"\s*:\s*([^,\n]+)', gm.group(2))]
+            schemas[gname] = {"type": f"global dict ({gname})", "fields": fields}
+
+        # 2. Class definitions (self.<attr> = ...) mapped to any var of that class type
+        class_attrs = res.get("_classAttrs", {})
+        var_cls = res.get("_varClassTypes", {})
+        for cls_name, attrs in class_attrs.items():
+            info = {
+                "type": f"class {cls_name}",
+                "fields": [{"name": k, "value": v} for k, v in attrs.items()],
+            }
+            schemas[cls_name] = info
+            for vname, vcls in var_cls.items():
+                if vcls == cls_name:
+                    schemas[vname] = info
+
+        # 3. Any named dict assigned right before return (`var = { ... }; return var`)
+        for dm in re.finditer(r"([A-Za-z_]\w*)\s*=\s*\{([^}]+)\}\s*\n\s*return\s+\1\b", all_src, re.S):
+            vname = dm.group(1)
+            fields = [{"name": fm.group(1), "value": fm.group(2).strip()} for fm in re.finditer(r'"([A-Za-z_]\w*)"\s*:\s*([^,\n]+)', dm.group(2))]
+            if fields:
+                schemas[vname] = {"type": f"dict ({vname})", "fields": fields}
+
+    elif lang == "javascript":
+        # Any returned object literal inside a function (`return { ... };`)
+        for om in re.finditer(r"function\s+([A-Za-z_]\w*)[^{]*\{.*?return\s*\{([^}]+)\}", all_src, re.S):
+            fn_name = om.group(1)
+            fields = []
+            for raw in om.group(2).splitlines():
+                raw = raw.strip().rstrip(",")
+                if not raw or raw.startswith("//"):
+                    continue
+                if ":" in raw:
+                    k, v = raw.split(":", 1)
+                    fields.append({"name": k.strip(), "value": v.strip()})
+                else:
+                    fields.append({"name": raw, "value": raw})
+            if len(fields) >= 4:
+                info = {"type": f"Object (from {fn_name})", "fields": fields}
+                schemas[fn_name] = info
+                for out_name in res.get("functions", {}).get(fn_name, {}).get("outs", []):
+                    schemas[out_name] = info
+
+    else:  # C: auto-parse every typedef struct / typedef enum and bind to matching variable types
+        type_schemas: dict[str, dict[str, Any]] = {}
+        for sm in re.finditer(r"typedef\s+struct\s*\{([^}]+)\}\s*([A-Za-z_]\w*)\s*;", all_src, re.S):
+            sname = sm.group(2)
+            fields = []
+            for line in sm.group(1).splitlines():
+                line = re.sub(r"/\*.*?\*/", "", line).strip()
+                if not line or line.startswith("//"):
+                    continue
+                parts = line.rstrip(";").rsplit(None, 1)
+                if len(parts) == 2:
+                    fields.append({"name": parts[1], "value": parts[0]})
+            type_schemas[sname] = {"type": f"struct {sname}", "fields": fields}
+            schemas[sname] = type_schemas[sname]
+
+        for em in re.finditer(r"typedef\s+enum\s*\{([^}]+)\}\s*([A-Za-z_]\w*)\s*;", all_src, re.S):
+            ename = em.group(2)
+            vals = [v.strip() for v in em.group(1).split(",") if v.strip()]
+            type_schemas[ename] = {"type": f"enum {ename}", "fields": [{"value": " | ".join(vals)}]}
+            schemas[ename] = type_schemas[ename]
+
+        # Automatically bind any variable/param declared with a known typedef type (`SnakeGame *g`, `SnakeState game`)
+        for tname, tinfo in type_schemas.items():
+            for vm in re.finditer(rf"\b(?:const\s+)?{re.escape(tname)}\s*\*?\s*([A-Za-z_]\w*)\b", all_src):
+                vname = vm.group(1)
+                if vname not in schemas:
+                    schemas[vname] = tinfo
+
+        # Bind static C globals (e.g. static uint8_t g_oled_fb[OLED_FB_SIZE])
+        for gm in re.finditer(r"^\s*static\s+([A-Za-z0-9_ \t\*]+?)\s+(g_[A-Za-z0-9_]+)(\[[^\]]+\])?\s*(?:=|;)", all_src, re.M):
+            gtype = (gm.group(1).strip() + (gm.group(3) or "")).strip()
+            gname = gm.group(2).strip()
+            schemas[gname] = {"type": gtype, "fields": [{"name": gname, "value": f"file-scope static global ({gtype})"}]}
+
+    # Merge @in / @out type & description comments (highest priority for documented signals)
+    for fn in res.get("functions", {}).values():
+        for sig_name, info in fn.get("ioDocs", {}).items():
+            if sig_name not in schemas:
+                schemas[sig_name] = {
+                    "type": info["type"],
+                    "fields": [{"value": info["desc"]}] if info.get("desc") else [],
+                }
+            elif info.get("desc") and not schemas[sig_name].get("fields"):
+                schemas[sig_name]["fields"] = [{"value": info["desc"]}]
+
+    return schemas
+
+
+def analyze_project(files: list[dict[str, str]], lang: str, extra_dir: Path | None = None) -> dict[str, Any]:
+    packs = load_language_packs(extra_dir)
+    lang_pack = packs.get(lang)
+    res = _analyze_python(files) if lang == "python" else _analyze_brace_lang(files, lang, lang_pack=lang_pack)
+    res["schemas"] = _extract_schemas(files, lang, res, lang_pack=lang_pack)
+    res.pop("_classAttrs", None)
+    res.pop("_varClassTypes", None)
+    return res

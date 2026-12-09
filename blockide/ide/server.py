@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Zero-dependency local HTTP server for the Simulink-style Block-Diagram IDE PoC.
+Uses analyzer.py to extract real dataflow graphs (AST Def-Use auto-wiring)
+from Python, JS, and C source files on disk, and runs real sandbox verification tests.
+"""
+import argparse
+import http.server
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.parse
+import webbrowser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "ide"))
+from analyzer import analyze_project, load_language_packs  # noqa: E402
+from spec_runner import verify_project_blocks  # noqa: E402
+
+PROJECTS = {
+    "pytorch_catdog": {
+        "name": "PyTorch Cat/Dog CNN",
+        "lang": "python",
+        "badge": "PyTorch NN",
+        "desc": "Real PyTorch ConvNet classifier with Global State stores (model, optimizer, TRAIN_HISTORY) & nested train_step.",
+        "files": ["pytorch_catdog/catdog_classifier.py"],
+        "test_cmd": [sys.executable, str(ROOT / "pytorch_catdog" / "test_catdog.py")],
+    },
+    "python_snake": {
+        "name": "Python Snake",
+        "lang": "python",
+        "badge": "Python AST",
+        "desc": "Grid-based Snake engine auto-wired via Python AST (main loop + step_game subsystem).",
+        "files": ["python_snake/snake_game.py"],
+        "test_cmd": [sys.executable, str(ROOT / "python_snake" / "test_snake.py")],
+    },
+    "web_snake": {
+        "name": "Web Snake App",
+        "lang": "javascript",
+        "badge": "JS + Canvas",
+        "desc": "Playable HTML5 Canvas Snake with live signal-flow highlighting & nested tick subsystem.",
+        "files": ["web_snake/snake_web.js"],
+        "test_cmd": ["node", str(ROOT / "web_snake" / "test_snake_web.mjs")],
+        "playable": True,
+    },
+    "esp32_single": {
+        "name": "ESP32 OLED (All-in-One)",
+        "lang": "c",
+        "badge": "C / ESP32",
+        "desc": "Single-file ESP32 + SSD1306 128x64 OLED firmware with feedback loop & step subsystem.",
+        "files": ["esp32_snake_single/snake_esp32_single.c"],
+        "test_cmd": [str(ROOT / "esp32_snake_single" / "test_single.exe")],
+    },
+    "esp32_modular": {
+        "name": "ESP32 OLED (Modular C)",
+        "lang": "c",
+        "badge": "C Multi-File",
+        "desc": "3 C libraries (input_buttons, snake_logic, oled_display) wired by main.c.",
+        "files": [
+            "esp32_snake_modular/snake_types.h",
+            "esp32_snake_modular/input_buttons.h",
+            "esp32_snake_modular/oled_display.h",
+            "esp32_snake_modular/main.c",
+            "esp32_snake_modular/input_buttons.c",
+            "esp32_snake_modular/snake_logic.c",
+            "esp32_snake_modular/oled_display.c",
+        ],
+        "test_cmd": [str(ROOT / "esp32_snake_modular" / "test_modular.exe")],
+    },
+}
+
+
+IGNORE_DIRS = {"node_modules", ".git", "__pycache__", "venv", ".venv", "dist", "build", ".idea", ".vscode"}
+BUILTIN_EXT_MAP = {
+    ".py": "python",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".ts": "javascript",
+    ".c": "c", ".h": "c", ".cpp": "c", ".hpp": "c", ".ino": "c",
+}
+
+
+def _get_ext_map(extra_dir: Path | None = None) -> dict[str, str]:
+    ext_map = dict(BUILTIN_EXT_MAP)
+    for lid, pack in load_language_packs(extra_dir).items():
+        for ext in pack.get("extensions", []):
+            ext_map[ext.lower()] = lid
+    return ext_map
+
+
+def _collect_source_files(target: Path, ext_map: dict[str, str] | None = None) -> list[dict]:
+    ext_map = ext_map or _get_ext_map(target if target.is_dir() else target.parent)
+    files_data = []
+    if target.is_file() and target.suffix.lower() in ext_map:
+        files_data.append({"name": target.name, "path": str(target), "content": target.read_text(encoding="utf-8", errors="replace")})
+    elif target.is_dir():
+        for fp in sorted(target.rglob("*")):
+            if any(part in IGNORE_DIRS for part in fp.parts):
+                continue
+            if fp.is_file() and fp.suffix.lower() in ext_map:
+                files_data.append({"name": fp.name, "path": str(fp), "content": fp.read_text(encoding="utf-8", errors="replace")})
+    return files_data
+
+
+def _analyze_file_bundle(files_data: list[dict], forced_lang: str = "", extra_dir: Path | None = None) -> tuple[str, int, dict]:
+    ext_map = _get_ext_map(extra_dir)
+    counts: dict[str, int] = {}
+    for f in files_data:
+        ext = Path(f["name"]).suffix.lower()
+        lid = ext_map.get(ext)
+        if lid:
+            counts[lid] = counts.get(lid, 0) + 1
+    lang = forced_lang or (max(counts, key=counts.get) if counts else "python")
+    matched = [f for f in files_data if ext_map.get(Path(f["name"]).suffix.lower()) == lang]
+    non_tests = [f for f in matched if not f["name"].lower().startswith("test")]
+    use_files = non_tests if non_tests else matched
+    analysis = analyze_project(use_files, lang, extra_dir=extra_dir)
+    return lang, len(use_files), analysis
+
+
+def _analyze_local_paths(paths: list[Path]) -> dict:
+    """Read local files/folders directly from disk.
+    Supports:
+    1. Explicit `.blockide.json` workspace manifest -> returns one tab per declared project.
+    2. Multi-project folder (subfolders with source files) -> auto-splits into tabs per project subfolder.
+    3. Single file / folder with multiple `@entry` functions -> returns one tab per entry pipeline.
+    """
+    # 1. Explicit `.blockide.json` workspace manifest
+    if len(paths) == 1 and paths[0].is_dir():
+        manifest = paths[0] / ".blockide.json"
+        if manifest.exists():
+            cfg = json.loads(manifest.read_text(encoding="utf-8"))
+            tabs = []
+            for p_cfg in cfg.get("projects", []):
+                sub = paths[0] / p_cfg["path"]
+                if not sub.exists():
+                    continue
+                fdata = _collect_source_files(sub)
+                if not fdata:
+                    continue
+                lang, fcount, analysis = _analyze_file_bundle(fdata, forced_lang=p_cfg.get("lang", ""))
+                tabs.append({
+                    "id": p_cfg.get("id", sub.name),
+                    "name": p_cfg.get("name", sub.name),
+                    "lang": lang,
+                    "fileCount": fcount,
+                    "entry": p_cfg.get("entry") or analysis["entry"],
+                    "analysis": analysis,
+                })
+            if tabs:
+                return {
+                    "ok": True,
+                    "source": ".blockide.json",
+                    "paths": [str(p) for p in paths],
+                    "label": cfg.get("name", paths[0].name),
+                    "tabs": tabs,
+                }
+
+        # 2. Auto-discover multi-project subfolders when no top-level source files exist
+        top_files = [c for c in paths[0].iterdir() if c.is_file() and c.suffix.lower() in _get_ext_map(paths[0])]
+        if not top_files:
+            sub_tabs = []
+            for child in sorted(paths[0].iterdir(), key=lambda x: x.name.lower()):
+                if not child.is_dir() or child.name in IGNORE_DIRS or child.name.startswith(".") or child.name in ("ide", "skills"):
+                    continue
+                fdata = _collect_source_files(child)
+                if not fdata:
+                    continue
+                lang, fcount, analysis = _analyze_file_bundle(fdata)
+                if analysis.get("graphs"):
+                    sub_tabs.append({
+                        "id": child.name,
+                        "name": child.name,
+                        "lang": lang,
+                        "fileCount": fcount,
+                        "entry": analysis["entry"],
+                        "analysis": analysis,
+                    })
+            if len(sub_tabs) >= 2:
+                return {
+                    "ok": True,
+                    "source": "auto-subfolders",
+                    "paths": [str(p) for p in paths],
+                    "label": paths[0].name,
+                    "tabs": sub_tabs,
+                }
+
+    # 3. Single project folder or file(s) — split into tabs if multiple @entry pipelines exist!
+    files_data = []
+    for p in paths:
+        files_data.extend(_collect_source_files(p))
+    if not files_data:
+        return {"ok": False, "error": "No supported source files (.py, .js, .c, .h) found."}
+
+    lang, fcount, analysis = _analyze_file_bundle(files_data)
+    entries = [
+        fn_id for fn_id, fn in analysis.get("functions", {}).items()
+        if fn.get("entry") and fn_id in analysis.get("graphs", {})
+    ]
+    if len(entries) >= 2:
+        tabs = [
+            {
+                "id": eid,
+                "name": analysis["functions"][eid]["title"],
+                "lang": lang,
+                "fileCount": fcount,
+                "entry": eid,
+                "analysis": {**analysis, "entry": eid},
+            }
+            for eid in entries
+        ]
+    else:
+        tabs = [{
+            "id": paths[0].name,
+            "name": paths[0].name if len(paths) == 1 else f"{paths[0].parent.name} ({len(paths)} files)",
+            "lang": lang,
+            "fileCount": fcount,
+            "entry": analysis["entry"],
+            "analysis": analysis,
+        }]
+
+    return {
+        "ok": True,
+        "source": "direct",
+        "lang": lang,
+        "fileCount": fcount,
+        "paths": [str(p) for p in paths],
+        "label": paths[0].name if len(paths) == 1 else f"{paths[0].parent.name} ({len(paths)} files)",
+        "tabs": tabs,
+        "analysis": tabs[0]["analysis"],
+    }
+
+
+def _native_pick(mode: str) -> list[str]:
+    """Launch native Windows Explorer picker via a short-lived tkinter subprocess."""
+    if mode == "folder":
+        code = (
+            "import tkinter as tk, tkinter.filedialog as fd, json; "
+            "r = tk.Tk(); r.withdraw(); r.lift(); r.attributes('-topmost', True); r.focus_force(); "
+            "p = fd.askdirectory(parent=r, title='Choose Project Folder'); r.destroy(); "
+            "print(json.dumps([p] if p else []))"
+        )
+    else:
+        code = (
+            "import tkinter as tk, tkinter.filedialog as fd, json; "
+            "r = tk.Tk(); r.withdraw(); r.lift(); r.attributes('-topmost', True); r.focus_force(); "
+            "ps = fd.askopenfilenames(parent=r, title='Choose Source File(s)', filetypes=[('Code Files', '*.py *.js *.mjs *.ts *.c *.h *.cpp *.ino'), ('All Files', '*.*')]); "
+            "r.destroy(); print(json.dumps(list(ps)))"
+        )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return json.loads(proc.stdout.strip())
+    return []
+
+
+class IdeHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(ROOT), **kwargs)
+
+    def log_message(self, format, *args):
+        pass
+
+    def _send_json(self, data, status=200):
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/analyze":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw)
+            lang = body.get("lang", "python")
+            code = body.get("code", "")
+            try:
+                analysis = analyze_project([{"name": "custom." + ("py" if lang == "python" else "js" if lang == "javascript" else "c"), "content": code}], lang)
+                return self._send_json({"ok": True, "analysis": analysis})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 400)
+
+        if parsed.path == "/api/write-file":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            file_path = Path(body.get("filePath", ""))
+            content = body.get("content", "")
+            if not file_path.is_file():
+                return self._send_json({"ok": False, "error": "File does not exist on disk."}, 400)
+            try:
+                file_path.write_text(content, encoding="utf-8")
+                return self._send_json({"ok": True, "filePath": str(file_path)})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 500)
+
+        if parsed.path == "/api/save-block":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            file_path = Path(body.get("filePath", ""))
+            start_line = int(body.get("startLine", 0))
+            end_line = int(body.get("endLine", 0))
+            new_content = body.get("newContent", "")
+            if not file_path.is_file() or start_line < 1 or end_line < start_line:
+                return self._send_json({"ok": False, "error": "Invalid file path or line range."}, 400)
+            try:
+                orig_text = file_path.read_text(encoding="utf-8")
+                eol = "\r\n" if "\r\n" in orig_text else "\n"
+                orig_lines = orig_text.splitlines()
+                replacement_lines = new_content.splitlines()
+                updated_lines = orig_lines[: start_line - 1] + replacement_lines + orig_lines[end_line:]
+                file_path.write_text(eol.join(updated_lines) + eol, encoding="utf-8")
+                return self._send_json({"ok": True, "filePath": str(file_path)})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 500)
+
+        if parsed.path == "/api/open-path":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw_paths = body.get("paths") or ([body["path"]] if body.get("path") else [])
+            p_objs = [Path(p) for p in raw_paths if p and Path(p).exists()]
+            if not p_objs:
+                return self._send_json({"ok": False, "error": "Path does not exist on disk."}, 400)
+            try:
+                return self._send_json(_analyze_local_paths(p_objs))
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 400)
+
+        if parsed.path == "/api/analyze-files":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw)
+            files = body.get("files", [])
+            if not files:
+                return self._send_json({"ok": False, "error": "No supported source files (.py, .js, .c, .h) found."}, 400)
+            # Auto-detect language from file extensions
+            counts = {"python": 0, "javascript": 0, "c": 0}
+            for f in files:
+                n = f.get("name", "").lower()
+                if n.endswith(".py"):
+                    counts["python"] += 1
+                elif n.endswith((".js", ".mjs", ".cjs", ".ts")):
+                    counts["javascript"] += 1
+                elif n.endswith((".c", ".h", ".cpp", ".hpp", ".ino")):
+                    counts["c"] += 1
+            lang = max(counts, key=counts.get)
+            if counts[lang] == 0:
+                return self._send_json({"ok": False, "error": "No .py, .js, or .c/.h files found in selection."}, 400)
+            # Filter to matching language files (and skip test_* files when non-test files exist)
+            exts = (".py",) if lang == "python" else (".js", ".mjs", ".cjs", ".ts") if lang == "javascript" else (".c", ".h", ".cpp", ".hpp", ".ino")
+            matched = [f for f in files if f.get("name", "").lower().endswith(exts)]
+            non_tests = [f for f in matched if not Path(f["name"]).name.lower().startswith("test")]
+            use_files = non_tests if non_tests else matched
+            try:
+                analysis = analyze_project(use_files, lang)
+                return self._send_json({"ok": True, "lang": lang, "fileCount": len(use_files), "analysis": analysis})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 400)
+
+        return self._send_json({"ok": False, "error": "Not found"}, 404)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            self.path = "/ide/index.html"
+            return super().do_GET()
+
+        if parsed.path == "/api/read-file":
+            qs = urllib.parse.parse_qs(parsed.query)
+            fp = Path(qs.get("path", [""])[0])
+            if not fp.is_file():
+                return self._send_json({"ok": False, "error": "File not found."}, 404)
+            return self._send_json({
+                "ok": True,
+                "path": str(fp),
+                "name": fp.name,
+                "content": fp.read_text(encoding="utf-8", errors="replace"),
+            })
+
+        if parsed.path == "/api/languages":
+            return self._send_json({"ok": True, "languages": load_language_packs()})
+
+        if parsed.path == "/api/browse":
+            qs = urllib.parse.parse_qs(parsed.query)
+            req_dir = qs.get("dir", [""])[0].strip()
+            target = Path(req_dir) if req_dir else ROOT
+            if not target.exists() or not target.is_dir():
+                target = ROOT
+            ext_map = _get_ext_map(target)
+            entries = []
+            try:
+                for child in sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+                    if child.name in IGNORE_DIRS or child.name.startswith("."):
+                        continue
+                    if child.is_dir():
+                        entries.append({"name": child.name, "path": str(child), "kind": "dir"})
+                    elif child.suffix.lower() in ext_map:
+                        entries.append({"name": child.name, "path": str(child), "kind": "file"})
+            except PermissionError:
+                pass
+            parent_str = str(target.parent) if target.parent != target else ""
+            return self._send_json({
+                "ok": True,
+                "dir": str(target),
+                "parent": parent_str,
+                "entries": entries,
+            })
+
+        if parsed.path in ("/api/pick-folder", "/api/pick-file"):
+            mode = "folder" if parsed.path.endswith("folder") else "file"
+            try:
+                chosen = _native_pick(mode)
+                if not chosen:
+                    return self._send_json({"ok": False, "cancelled": True})
+                return self._send_json(_analyze_local_paths([Path(p) for p in chosen]))
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 500)
+
+        if parsed.path == "/api/projects":
+            payload = {}
+            for pid, meta in PROJECTS.items():
+                files_data = []
+                for rel in meta["files"]:
+                    fp = ROOT / rel
+                    files_data.append({
+                        "path": str(fp),
+                        "name": fp.name,
+                        "content": fp.read_text(encoding="utf-8") if fp.exists() else "",
+                    })
+                analysis = analyze_project(files_data, meta["lang"])
+                payload[pid] = {
+                    "id": pid,
+                    "name": meta["name"],
+                    "lang": meta["lang"],
+                    "badge": meta["badge"],
+                    "desc": meta["desc"],
+                    "playable": meta.get("playable", False),
+                    "analysis": analysis,
+                }
+            return self._send_json(payload)
+
+        if parsed.path == "/api/verify-blocks":
+            qs = urllib.parse.parse_qs(parsed.query)
+            pid = qs.get("project", [""])[0]
+            if pid not in PROJECTS:
+                return self._send_json({"ok": False, "error": "Unknown project"}, 400)
+            meta = PROJECTS[pid]
+            file_paths = [ROOT / r for r in meta["files"]]
+            files_data = [{"name": fp.name, "content": fp.read_text(encoding="utf-8") if fp.exists() else ""} for fp in file_paths]
+            analysis = analyze_project(files_data, meta["lang"])
+            per_block = verify_project_blocks(meta["lang"], file_paths, analysis["functions"], meta["test_cmd"])
+            return self._send_json({"ok": True, "blocks": per_block})
+
+        if parsed.path == "/api/test":
+            qs = urllib.parse.parse_qs(parsed.query)
+            pid = qs.get("project", [""])[0]
+            if pid not in PROJECTS:
+                return self._send_json({"ok": False, "output": "Unknown project"}, 400)
+            cmd = PROJECTS[pid]["test_cmd"]
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=30
+                )
+                out = (proc.stdout or "") + (proc.stderr or "")
+                return self._send_json({"ok": proc.returncode == 0, "output": out.strip()})
+            except Exception as exc:
+                return self._send_json({"ok": False, "output": str(exc)}, 500)
+
+        return super().do_GET()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Block-Diagram IDE local server")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))
+    parser.add_argument("--open", dest="open_path", default="", help="Optional local folder/file to auto-open")
+    parser.add_argument("--browser", action="store_true", help="Open default browser automatically")
+    args = parser.parse_args()
+
+    url = f"http://127.0.0.1:{args.port}/"
+    if args.open_path:
+        url += "?open=" + urllib.parse.quote(str(Path(args.open_path).resolve()))
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), IdeHandler)
+    print(f"Block-Diagram IDE running at {url}", flush=True)
+    if args.browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

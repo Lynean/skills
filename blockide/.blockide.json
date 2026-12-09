@@ -1,0 +1,35 @@
+{
+  "name": "Block-Diagram IDE PoC Workspace",
+  "projects": [
+    {
+      "id": "pytorch_catdog",
+      "name": "PyTorch Cat/Dog CNN",
+      "lang": "python",
+      "path": "pytorch_catdog"
+    },
+    {
+      "id": "python_snake",
+      "name": "Python Snake",
+      "lang": "python",
+      "path": "python_snake"
+    },
+    {
+      "id": "web_snake",
+      "name": "Web Snake App",
+      "lang": "javascript",
+      "path": "web_snake"
+    },
+    {
+      "id": "esp32_single",
+      "name": "ESP32 OLED (All-in-One)",
+      "lang": "c",
+      "path": "esp32_snake_single"
+    },
+    {
+      "id": "esp32_modular",
+      "name": "ESP32 OLED (Modular C)",
+      "lang": "c",
+      "path": "esp32_snake_modular"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "id": "java",
+  "name": "Java",
+  "extensions": [".java"],
+  "commentPrefix": "//",
+  "fnPattern": "^[ \\t]*(?:public|private|protected)?\\s*(?:static\\s+)?(?:final\\s+)?[A-Za-z_][A-Za-z0-9_<>\\[\\]]*\\s+([A-Za-z_]\\w*)\\s*\\(([^)]*)\\)[^{]*\\{",
+  "mutParamPattern": "",
+  "structPattern": "(?:public\\s+)?class\\s+([A-Za-z_]\\w*)[^{]*\\{",
+  "highlight": {
+    "ctrl": ["if", "else", "for", "while", "do", "switch", "case", "return", "break", "continue", "try", "catch", "finally", "throw", "import", "package"],
+    "decl": ["public", "private", "protected", "static", "final", "class", "interface", "extends", "implements", "new", "this", "super", "void", "true", "false", "null"],
+    "types": ["int", "long", "double", "float", "boolean", "char", "byte", "short", "String", "List", "Map", "Set", "Optional", "Object"]
+  }
+}

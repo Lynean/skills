@@ -819,6 +819,44 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             }
             bodies[name] = body_text
 
+        # Also detect top-level (0-indent) JS/TS arrow functions: `export const foo = async (a, b) => {`
+        if lang == "javascript":
+            arrow_pat = re.compile(
+                r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(async\s+)?\(([^)]*)\)\s*(?::\s*[^=]+)?=>\s*\{",
+                re.M,
+            )
+            for am in arrow_pat.finditer(src):
+                aname = am.group(1)
+                if aname in funcs and funcs[aname].get("file") == f["name"]:
+                    continue
+                if aname in funcs:
+                    stem = Path(f["name"]).stem.replace("[", "").replace("]", "")
+                    aname = f"{stem}_{aname}"
+                start_pos = am.start()
+                brace_pos = am.end() - 1
+                end_pos = _find_brace_block(src, brace_pos)
+                start_ln = src[:start_pos].count("\n") + 1
+                end_ln = src[:end_pos].count("\n") + 1
+                meta = _extract_leading_meta(lines, start_ln, lang, comment_prefix=comment_prefix)
+                body_text = src[brace_pos + 1 : end_pos]
+                if am.group(2) and not meta["triggers"]:
+                    meta["triggers"].append("async await")
+                params = [p.strip() for p in am.group(3).split(",") if p.strip()]
+                full_str = "\n".join(lines[meta["metaStartLine"] - 1 : end_ln])
+                funcs[aname] = {
+                    "id": aname,
+                    "title": _pretty_title(aname),
+                    "file": f["name"],
+                    "filePath": f.get("path", ""),
+                    "startLine": start_ln,
+                    "endLine": end_ln,
+                    "params": params,
+                    "code": src[start_pos : end_pos + 1],
+                    "editableSource": full_str,
+                    **meta,
+                }
+                bodies[aname] = body_text
+
         # Also detect JS top-level DOMContentLoaded / window load entry listeners
         if lang == "javascript":
             dom_pat = re.compile(
@@ -1815,13 +1853,23 @@ def check_annotation_coverage(
         if line_span > 80 and not _extract_code_cells(meta.get("code", ""), meta.get("startLine", 1)):
             missing_cells.append(f"{loc} {fn_id}() ({line_span} lines) — consider adding @cell markers")
 
+    graphs = analysis.get("graphs", {})
+    graph_count = len(graphs)
+    missing_entry_graphs = [
+        f"{_rel_loc(m, base_dir)} {fid}() — marked @entry but produced no graph"
+        for fid, m in funcs.items()
+        if m.get("entry") and fid not in graphs
+    ]
     pct = (annotated / total * 100.0) if total else 100.0
+    ok = (len(missing_desc) == 0) and (graph_count > 0) and (len(missing_entry_graphs) == 0)
     return {
-        "ok": len(missing_desc) == 0,
+        "ok": ok,
         "total": total,
         "annotated": annotated,
         "percent": round(pct, 1),
+        "graphCount": graph_count,
         "missingDesc": missing_desc,
+        "missingEntryGraphs": missing_entry_graphs,
         "missingCells": missing_cells,
     }
 
@@ -1862,7 +1910,13 @@ def _cli_main() -> None:
     if args.check_coverage:
         cov = check_annotation_coverage(res, base_dir=base_dir)
         status = "PASS" if cov["ok"] else "INCOMPLETE"
-        print(f"[{status}] BlockIDE Coverage: {cov['annotated']}/{cov['total']} functions annotated ({cov['percent']}%)")
+        print(f"[{status}] BlockIDE Coverage: {cov['annotated']}/{cov['total']} functions annotated ({cov['percent']}%), {cov['graphCount']} dataflow graphs extracted")
+        if cov["graphCount"] == 0:
+            print("  - ERROR: 0 multi-block dataflow graphs extracted (check @entry or function syntax)")
+        if cov["missingEntryGraphs"]:
+            print("Entry functions without extracted graphs:")
+            for item in cov["missingEntryGraphs"]:
+                print(f"  - {item}")
         if cov["missingDesc"]:
             print("Missing @desc annotations:")
             for item in cov["missingDesc"]:

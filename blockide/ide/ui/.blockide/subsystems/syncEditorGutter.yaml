@@ -1,0 +1,9 @@
+subsystem: syncEditorGutter
+loc: "side_editor.js:L10-L24"
+desc: Syncs the right-side editor line-number gutter and live syntax-highlighted overlay with the active textarea.
+blocks:
+  highlightCodeLine:
+    loc: "syntax.js:L119-L199"
+    group: "Syntax | Highlighter"
+    desc: Tokenizes a single line of source code into VS Code Dark+ highlighted HTML spans using built-in or dynamic language pack rules.
+    constants: ["DEFAULT_CTRL_WORDS=new Set([", "DEFAULT_DECL_WORDS=new Set([", "DEFAULT_TYPE_WORDS=new Set(["]

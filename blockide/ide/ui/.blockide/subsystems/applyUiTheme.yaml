@@ -1,0 +1,9 @@
+subsystem: applyUiTheme
+loc: "state.js:L78-L91"
+desc: "Applies light or dark theme, persists preference to localStorage, and updates the theme toggle button label."
+blocks:
+  renderGraphPipeline:
+    loc: "renderer.js:L931-L962"
+    subsystem: subsystems/renderGraphPipeline.yaml
+    group: "Renderer | Pipeline"
+    desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."

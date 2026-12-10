@@ -4,35 +4,44 @@ desc: "Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Se
 blocks:
   renderMinimap:
     loc: "layout.js:L274-L323"
+    subsystem: subsystems/renderMinimap.yaml
     group: "Layout | Minimap"
     desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
   isDarkTheme:
     loc: "state.js:L65-L68"
     group: "State | Theme"
     desc: Returns true when dark theme is currently active on document.body.
+  applyUiTheme:
+    loc: "state.js:L78-L91"
+    subsystem: subsystems/applyUiTheme.yaml
+    group: "State | Theme"
+    desc: "Applies light or dark theme, persists preference to localStorage, and updates the theme toggle button label."
   reflowBlockPositions:
     loc: "layout.js:L154-L266"
     group: "Layout | Reflow"
     desc: "Measures actual expanded/compact block dimensions, dynamically spaces columns and rows so expanding multiple blocks pushes neighbors apart cleanly, and positions the bottom Global State bus row."
+    constants: [ROW_GAP=104, TOP_PAD=120, "LEFT_PAD=Math.max(240, Math.min(340, maxEnvChars * 7.5 + 90))"]
   drawSignalWires:
-    loc: "renderer.js:L452-L890"
+    loc: "renderer.js:L469-L921"
     subsystem: subsystems/drawSignalWires.yaml
     group: "Renderer | Wires"
-    triggers: [pop · click, chip · click]
+    triggers: [gRect · mouseenter, gRect · mouseleave]
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
+    constants: [ENV_RAIL_X=24, OUT_RAIL_X=maxBlockRight + 115]
     cells:
-      - "1 [L489-L644]: Drawing non-overlapping dashed @group containers"
-      - "2 [L645-L688]: Routing Left Environment Input Rail"
-      - "3 [L690-L726]: Routing Forward and Bypass Signal Wires"
-      - "4 [L728-L766]: Routing Feedback and Right Output Rails"
-      - "5 [L768-L853]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
-      - "6 [L855-L890]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+      - "1 [L506-L675]: Drawing non-overlapping dashed @group containers"
+      - "2 [L676-L719]: Routing Left Environment Input Rail"
+      - "3 [L721-L757]: Routing Forward and Bypass Signal Wires"
+      - "4 [L759-L797]: Routing Feedback and Right Output Rails"
+      - "5 [L799-L884]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
+      - "6 [L886-L920]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
   escHtml:
     loc: "state.js:L44-L47"
     group: "State | Utils"
     desc: "Escapes HTML special characters (&, <, >) for safe DOM/SVG rendering."
   openLocalDiskPath:
     loc: "workspace.js:L164-L196"
+    subsystem: subsystems/openLocalDiskPath.yaml
     group: "Workspace | Disk IO"
     triggers: [async await]
     desc: "Opens a local folder or file path directly from disk via /api/open-path and renders its workspace tabs & graph."
@@ -59,15 +68,16 @@ blocks:
     triggers: [span · click]
     desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
   renderGraphPipeline:
-    loc: "renderer.js:L900-L931"
+    loc: "renderer.js:L931-L962"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
   setHoverFocus:
-    loc: "renderer.js:L11-L56"
+    loc: "renderer.js:L11-L73"
     group: "Renderer | Interactions"
     desc: "Highlights a hovered block along with its directly connected wires, pins, and neighbor blocks while dimming unrelated elements."
 wires:
+  - "isDarkTheme --(isDark → theme)--> applyUiTheme"
   - "reflowBlockPositions --(boxes → boxes)--> drawSignalWires"
 enable_gates:
   - reflowBlockPositions <- if signal popover is open (from uiState)
@@ -78,6 +88,7 @@ enable_gates:
 global_state:
   uiState:
     writes:
+      - "applyUiTheme: write uiState"
       - "reflowBlockPositions: write uiState"
       - "drawSignalWires: write uiState"
       - "openLocalDiskPath: write uiState"
@@ -89,6 +100,7 @@ global_state:
       - "setHoverFocus: write uiState"
     reads:
       - "renderMinimap: read uiState"
+      - "applyUiTheme: read uiState"
       - "reflowBlockPositions: read uiState"
       - "drawSignalWires: read uiState"
       - "openLocalDiskPath: read uiState"

@@ -1,5 +1,5 @@
 subsystem: drawSignalWires
-loc: "renderer.js:L452-L890"
+loc: "renderer.js:L469-L921"
 desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
 blocks:
   isDarkTheme:
@@ -10,6 +10,10 @@ blocks:
     loc: "state.js:L55-L60"
     group: "State | Utils"
     desc: Creates an SVG element with attributes and optional text content.
+  setHoverFocus:
+    loc: "renderer.js:L11-L73"
+    group: "Renderer | Interactions"
+    desc: "Highlights a hovered block along with its directly connected wires, pins, and neighbor blocks while dimming unrelated elements."
   findFreePinY:
     loc: "layout.js:L100-L145"
     group: "Layout | Pins"
@@ -26,24 +30,21 @@ blocks:
     loc: "layout.js:L79-L89"
     group: "Layout | Pins"
     desc: "Splits a \"src -> dst\" signal string into separate output-pin and input-pin names."
-  setHoverFocus:
-    loc: "renderer.js:L11-L56"
-    group: "Renderer | Interactions"
-    desc: "Highlights a hovered block along with its directly connected wires, pins, and neighbor blocks while dimming unrelated elements."
   renderMinimap:
     loc: "layout.js:L274-L323"
+    subsystem: subsystems/renderMinimap.yaml
     group: "Layout | Minimap"
     desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
 wires:
   - "lookupSignalSchema --(schema.type → raw)--> escHtml"
 enable_gates:
   - "setHoverFocus <- if uiState.hoveredNodeId && uiState.nod… (from uiState)"
+  - "setHoverFocus <- else (not uiState.hoveredNodeId && uiState.nod…) (from uiState)"
 global_state:
   uiState:
     writes:
-      - "lookupSignalSchema: write uiState"
       - "setHoverFocus: write uiState"
     reads:
-      - "lookupSignalSchema: read uiState"
       - "setHoverFocus: read uiState"
+      - "lookupSignalSchema: read uiState"
       - "renderMinimap: read uiState"

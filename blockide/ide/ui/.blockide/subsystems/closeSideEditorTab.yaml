@@ -4,6 +4,7 @@ desc: "Closes one file tab in the right-side editor, hiding the pane completely 
 blocks:
   renderMinimap:
     loc: "layout.js:L274-L323"
+    subsystem: subsystems/renderMinimap.yaml
     group: "Layout | Minimap"
     desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
   switchSideEditorTab:
@@ -20,7 +21,7 @@ blocks:
 enable_gates:
   - renderMinimap <- if uiState.openEditorTabs.length === 0 (from uiState)
   - switchSideEditorTab <- if uiState.activeEditorPath === filePat… (from uiState)
-  - renderSideEditorTabs <- if uiState.activeEditorPath === filePat… (from uiState)
+  - renderSideEditorTabs <- else (not uiState.activeEditorPath === filePat…) (from uiState)
 global_state:
   uiState:
     writes:

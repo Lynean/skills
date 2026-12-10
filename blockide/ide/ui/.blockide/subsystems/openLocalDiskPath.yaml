@@ -1,0 +1,9 @@
+subsystem: openLocalDiskPath
+loc: "workspace.js:L164-L196"
+desc: "Opens a local folder or file path directly from disk via /api/open-path and renders its workspace tabs & graph."
+blocks:
+  activateWorkspaceTab:
+    loc: "workspace.js:L104-L117"
+    subsystem: subsystems/activateWorkspaceTab.yaml
+    group: "Workspace | Tabs"
+    desc: Activates a specific workspace tab and renders its entry dataflow graph on the single canvas.

@@ -1,13 +1,14 @@
 subsystem: renderGraphPipeline
-loc: "renderer.js:L900-L931"
+loc: "renderer.js:L931-L962"
 desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
 blocks:
   computeTopologicalCols:
     loc: "layout.js:L10-L71"
     group: "Layout | Topology"
     desc: Assigns each node in a dataflow graph to its longest-path topological column (left-to-right).
+    constants: [MAX_PER_COL=3]
   buildBlockCards:
-    loc: "renderer.js:L135-L443"
+    loc: "renderer.js:L152-L460"
     subsystem: subsystems/buildBlockCards.yaml
     group: "Renderer | Cards"
     triggers: [zoomBtn · click, head · click]
@@ -16,21 +17,24 @@ blocks:
     loc: "layout.js:L154-L266"
     group: "Layout | Reflow"
     desc: "Measures actual expanded/compact block dimensions, dynamically spaces columns and rows so expanding multiple blocks pushes neighbors apart cleanly, and positions the bottom Global State bus row."
+    constants: [ROW_GAP=104, TOP_PAD=120, "LEFT_PAD=Math.max(240, Math.min(340, maxEnvChars * 7.5 + 90))"]
   drawSignalWires:
-    loc: "renderer.js:L452-L890"
+    loc: "renderer.js:L469-L921"
     subsystem: subsystems/drawSignalWires.yaml
     group: "Renderer | Wires"
-    triggers: [pop · click, chip · click]
+    triggers: [gRect · mouseenter, gRect · mouseleave]
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
+    constants: [ENV_RAIL_X=24, OUT_RAIL_X=maxBlockRight + 115]
     cells:
-      - "1 [L489-L644]: Drawing non-overlapping dashed @group containers"
-      - "2 [L645-L688]: Routing Left Environment Input Rail"
-      - "3 [L690-L726]: Routing Forward and Bypass Signal Wires"
-      - "4 [L728-L766]: Routing Feedback and Right Output Rails"
-      - "5 [L768-L853]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
-      - "6 [L855-L890]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+      - "1 [L506-L675]: Drawing non-overlapping dashed @group containers"
+      - "2 [L676-L719]: Routing Left Environment Input Rail"
+      - "3 [L721-L757]: Routing Forward and Bypass Signal Wires"
+      - "4 [L759-L797]: Routing Feedback and Right Output Rails"
+      - "5 [L799-L884]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
+      - "6 [L886-L920]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
   renderMinimap:
     loc: "layout.js:L274-L323"
+    subsystem: subsystems/renderMinimap.yaml
     group: "Layout | Minimap"
     desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
 wires:

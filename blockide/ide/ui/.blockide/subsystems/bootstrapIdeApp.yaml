@@ -24,10 +24,12 @@ blocks:
     triggers: [DOMContentLoaded / Ctrl+K / wheel]
     desc: "Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox."
   renderGraphPipeline:
-    loc: "renderer.js:L900-L931"
+    loc: "renderer.js:L931-L962"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
+enable_gates:
+  - renderGraphPipeline <- if createUiState.currentGraph (from createUiState)
 global_state:
   uiState:
     writes:

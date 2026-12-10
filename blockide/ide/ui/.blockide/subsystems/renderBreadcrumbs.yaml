@@ -3,7 +3,7 @@ loc: "workspace.js:L8-L74"
 desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
 blocks:
   renderGraphPipeline:
-    loc: "renderer.js:L900-L931"
+    loc: "renderer.js:L931-L962"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."

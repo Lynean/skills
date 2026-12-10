@@ -1,0 +1,8 @@
+subsystem: renderMinimap
+loc: "layout.js:L274-L323"
+desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
+blocks:
+  isDarkTheme:
+    loc: "state.js:L65-L68"
+    group: "State | Theme"
+    desc: Returns true when dark theme is currently active on document.body.

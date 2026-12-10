@@ -1,5 +1,5 @@
 subsystem: buildBlockCards
-loc: "renderer.js:L135-L443"
+loc: "renderer.js:L152-L460"
 desc: "Builds all draggable, in-place expandable HTML block cards (subsystems, leaf blocks, library blocks, and Global State store cards) into #nodeLayer."
 blocks:
   loadSavedOffsets:
@@ -22,10 +22,12 @@ blocks:
     loc: "syntax.js:L119-L199"
     group: "Syntax | Highlighter"
     desc: Tokenizes a single line of source code into VS Code Dark+ highlighted HTML spans using built-in or dynamic language pack rules.
+    constants: ["DEFAULT_CTRL_WORDS=new Set([", "DEFAULT_DECL_WORDS=new Set([", "DEFAULT_TYPE_WORDS=new Set(["]
   resolveBlockColor:
     loc: "syntax.js:L46-L62"
     group: "Syntax | Theme"
     desc: "Resolves a block's @color preset or custom CSS hex color for the current light/dark theme."
+    constants: ["COLOR_PRESETS_LIGHT={", "COLOR_PRESETS_DARK={"]
   renderBreadcrumbs:
     loc: "workspace.js:L8-L74"
     subsystem: subsystems/renderBreadcrumbs.yaml
@@ -33,7 +35,7 @@ blocks:
     triggers: [span · click]
     desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
   renderGraphPipeline:
-    loc: "renderer.js:L900-L931"
+    loc: "renderer.js:L931-L962"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
@@ -41,19 +43,21 @@ blocks:
     loc: "layout.js:L154-L266"
     group: "Layout | Reflow"
     desc: "Measures actual expanded/compact block dimensions, dynamically spaces columns and rows so expanding multiple blocks pushes neighbors apart cleanly, and positions the bottom Global State bus row."
+    constants: [ROW_GAP=104, TOP_PAD=120, "LEFT_PAD=Math.max(240, Math.min(340, maxEnvChars * 7.5 + 90))"]
   drawSignalWires:
-    loc: "renderer.js:L452-L890"
+    loc: "renderer.js:L469-L921"
     subsystem: subsystems/drawSignalWires.yaml
     group: "Renderer | Wires"
-    triggers: [pop · click, chip · click]
+    triggers: [gRect · mouseenter, gRect · mouseleave]
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
+    constants: [ENV_RAIL_X=24, OUT_RAIL_X=maxBlockRight + 115]
     cells:
-      - "1 [L489-L644]: Drawing non-overlapping dashed @group containers"
-      - "2 [L645-L688]: Routing Left Environment Input Rail"
-      - "3 [L690-L726]: Routing Forward and Bypass Signal Wires"
-      - "4 [L728-L766]: Routing Feedback and Right Output Rails"
-      - "5 [L768-L853]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
-      - "6 [L855-L890]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+      - "1 [L506-L675]: Drawing non-overlapping dashed @group containers"
+      - "2 [L676-L719]: Routing Left Environment Input Rail"
+      - "3 [L721-L757]: Routing Forward and Bypass Signal Wires"
+      - "4 [L759-L797]: Routing Feedback and Right Output Rails"
+      - "5 [L799-L884]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
+      - "6 [L886-L920]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
   openFileInSideEditor:
     loc: "side_editor.js:L135-L153"
     subsystem: subsystems/openFileInSideEditor.yaml
@@ -67,7 +71,7 @@ blocks:
     triggers: [async await]
     desc: Re-reads the active local folder/file or built-in project from disk after a block or side-editor save and re-renders the current scope.
   attachCardInteractions:
-    loc: "renderer.js:L65-L124"
+    loc: "renderer.js:L82-L141"
     subsystem: subsystems/attachCardInteractions.yaml
     group: "Renderer | Interactions"
     triggers: [pointerdown / pointerenter]
@@ -79,6 +83,15 @@ blocks:
 wires:
   - "isDarkTheme --(isDark → dark)--> resolveBlockColor"
   - "reflowBlockPositions --(boxes → boxes)--> drawSignalWires"
+enable_gates:
+  - renderBreadcrumbs <- if card.querySelector (from card)
+  - renderGraphPipeline <- if card.querySelector (from card)
+  - "reflowBlockPositions <- if card.querySelector && editorTa && ed… (from card)"
+  - "drawSignalWires <- if card.querySelector && editorTa && ed… (from card)"
+  - openFileInSideEditor <- if card.querySelector (from card)
+  - "refreshActiveGraphFromDisk <- if card.querySelector && editorTa && ed… (from card)"
+  - reflowBlockPositions <- if card.querySelector (from card)
+  - drawSignalWires <- if card.querySelector (from card)
 global_state:
   uiState:
     writes:
@@ -89,7 +102,6 @@ global_state:
       - "openFileInSideEditor: write uiState"
       - "refreshActiveGraphFromDisk: write uiState"
       - "attachCardInteractions: write uiState"
-      - "lookupSignalSchema: write uiState"
     reads:
       - "loadSavedOffsets: read uiState"
       - "highlightCodeLine: read uiState"
@@ -101,3 +113,8 @@ global_state:
       - "refreshActiveGraphFromDisk: read uiState"
       - "attachCardInteractions: read uiState"
       - "lookupSignalSchema: read uiState"
+  card:
+    writes:
+      - "attachCardInteractions: write card"
+    reads:
+      - "attachCardInteractions: read card"

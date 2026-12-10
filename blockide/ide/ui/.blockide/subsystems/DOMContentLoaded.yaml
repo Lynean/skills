@@ -1,0 +1,10 @@
+subsystem: DOMContentLoaded
+loc: "app.js:L23-L25"
+desc: Top-level DOMContentLoaded application startup handler.
+blocks:
+  bootstrapIdeApp:
+    loc: "app.js:L9-L20"
+    subsystem: subsystems/bootstrapIdeApp.yaml
+    group: "App | Bootstrap"
+    triggers: [DOMContentLoaded]
+    desc: "Bootstraps the Block-Diagram IDE frontend: creates shared uiState, loads theme & language packs, wires the resizable multi-tab side editor, initializes workspace controls & project picker, and renders the active dataflow graph."

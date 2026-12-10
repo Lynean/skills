@@ -1,30 +1,32 @@
 subsystem: attachCardInteractions
-loc: "renderer.js:L65-L124"
+loc: "renderer.js:L82-L141"
 desc: "Attaches pointer drag-to-move, click-to-expand in-place, and hover-focus handlers to a block card."
 blocks:
   reflowBlockPositions:
     loc: "layout.js:L154-L266"
     group: "Layout | Reflow"
     desc: "Measures actual expanded/compact block dimensions, dynamically spaces columns and rows so expanding multiple blocks pushes neighbors apart cleanly, and positions the bottom Global State bus row."
+    constants: [ROW_GAP=104, TOP_PAD=120, "LEFT_PAD=Math.max(240, Math.min(340, maxEnvChars * 7.5 + 90))"]
   drawSignalWires:
-    loc: "renderer.js:L452-L890"
+    loc: "renderer.js:L469-L921"
     subsystem: subsystems/drawSignalWires.yaml
     group: "Renderer | Wires"
-    triggers: [pop · click, chip · click]
+    triggers: [gRect · mouseenter, gRect · mouseleave]
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
+    constants: [ENV_RAIL_X=24, OUT_RAIL_X=maxBlockRight + 115]
     cells:
-      - "1 [L489-L644]: Drawing non-overlapping dashed @group containers"
-      - "2 [L645-L688]: Routing Left Environment Input Rail"
-      - "3 [L690-L726]: Routing Forward and Bypass Signal Wires"
-      - "4 [L728-L766]: Routing Feedback and Right Output Rails"
-      - "5 [L768-L853]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
-      - "6 [L855-L890]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+      - "1 [L506-L675]: Drawing non-overlapping dashed @group containers"
+      - "2 [L676-L719]: Routing Left Environment Input Rail"
+      - "3 [L721-L757]: Routing Forward and Bypass Signal Wires"
+      - "4 [L759-L797]: Routing Feedback and Right Output Rails"
+      - "5 [L799-L884]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
+      - "6 [L886-L920]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
   saveNodeOffsets:
     loc: "state.js:L115-L130"
     group: "State | Persistence"
     desc: "Persists manual dragged block offsets (dx, dy) to localStorage for the current graph scope."
   setHoverFocus:
-    loc: "renderer.js:L11-L56"
+    loc: "renderer.js:L11-L73"
     group: "Renderer | Interactions"
     desc: "Highlights a hovered block along with its directly connected wires, pins, and neighbor blocks while dimming unrelated elements."
 wires:

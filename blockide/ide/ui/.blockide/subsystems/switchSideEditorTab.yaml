@@ -4,6 +4,7 @@ desc: Activates an already-open file tab in the right-side editor and refreshes 
 blocks:
   syncEditorGutter:
     loc: "side_editor.js:L10-L24"
+    subsystem: subsystems/syncEditorGutter.yaml
     group: "Side Editor | View"
     desc: Syncs the right-side editor line-number gutter and live syntax-highlighted overlay with the active textarea.
   renderSideEditorTabs:

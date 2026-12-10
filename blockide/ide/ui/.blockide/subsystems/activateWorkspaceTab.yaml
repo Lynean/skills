@@ -4,6 +4,7 @@ desc: Activates a specific workspace tab and renders its entry dataflow graph on
 blocks:
   renderWorkspaceTabs:
     loc: "workspace.js:L81-L97"
+    subsystem: subsystems/renderWorkspaceTabs.yaml
     group: "Workspace | Tabs"
     triggers: [el · click]
     desc: "Renders multi-project workspace tabs when opening a folder with .blockide.json, multiple subfolders, or multiple @entry pipelines."
@@ -14,7 +15,7 @@ blocks:
     triggers: [span · click]
     desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
   renderGraphPipeline:
-    loc: "renderer.js:L900-L931"
+    loc: "renderer.js:L931-L962"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."

@@ -7,25 +7,39 @@ subsystems:
     desc: "Bootstraps the Block-Diagram IDE frontend: creates shared uiState, loads theme & language packs, wires the resizable multi-tab side editor, initializes workspace controls & project picker, and renders the active dataflow graph."
     children: [initSideEditor, initWorkspaceControls, renderGraphPipeline]
     file: subsystems/bootstrapIdeApp.yaml
+  DOMContentLoaded:
+    loc: "app.js:L23-L25"
+    desc: Top-level DOMContentLoaded application startup handler.
+    children: [bootstrapIdeApp]
+    file: subsystems/DOMContentLoaded.yaml
+  renderMinimap:
+    loc: "layout.js:L274-L323"
+    desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
+    file: subsystems/renderMinimap.yaml
   attachCardInteractions:
-    loc: "renderer.js:L65-L124"
+    loc: "renderer.js:L82-L141"
     desc: "Attaches pointer drag-to-move, click-to-expand in-place, and hover-focus handlers to a block card."
     children: [drawSignalWires]
     file: subsystems/attachCardInteractions.yaml
   buildBlockCards:
-    loc: "renderer.js:L135-L443"
+    loc: "renderer.js:L152-L460"
     desc: "Builds all draggable, in-place expandable HTML block cards (subsystems, leaf blocks, library blocks, and Global State store cards) into #nodeLayer."
     children: [renderBreadcrumbs, renderGraphPipeline, drawSignalWires, openFileInSideEditor, refreshActiveGraphFromDisk, attachCardInteractions]
     file: subsystems/buildBlockCards.yaml
   drawSignalWires:
-    loc: "renderer.js:L452-L890"
+    loc: "renderer.js:L469-L921"
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
+    children: [renderMinimap]
     file: subsystems/drawSignalWires.yaml
   renderGraphPipeline:
-    loc: "renderer.js:L900-L931"
+    loc: "renderer.js:L931-L962"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
-    children: [buildBlockCards, drawSignalWires]
+    children: [buildBlockCards, drawSignalWires, renderMinimap]
     file: subsystems/renderGraphPipeline.yaml
+  syncEditorGutter:
+    loc: "side_editor.js:L10-L24"
+    desc: Syncs the right-side editor line-number gutter and live syntax-highlighted overlay with the active textarea.
+    file: subsystems/syncEditorGutter.yaml
   renderSideEditorTabs:
     loc: "side_editor.js:L62-L84"
     desc: "Renders the multi-file tab strip inside the right-side editor pane with dirty indicators (*) and close buttons."
@@ -34,17 +48,17 @@ subsystems:
   switchSideEditorTab:
     loc: "side_editor.js:L91-L100"
     desc: Activates an already-open file tab in the right-side editor and refreshes its textarea and line gutter.
-    children: [renderSideEditorTabs]
+    children: [syncEditorGutter, renderSideEditorTabs]
     file: subsystems/switchSideEditorTab.yaml
   closeSideEditorTab:
     loc: "side_editor.js:L107-L123"
     desc: "Closes one file tab in the right-side editor, hiding the pane completely if it was the last open tab."
-    children: [switchSideEditorTab, renderSideEditorTabs]
+    children: [renderMinimap, switchSideEditorTab, renderSideEditorTabs]
     file: subsystems/closeSideEditorTab.yaml
   openFileInSideEditor:
     loc: "side_editor.js:L135-L153"
     desc: "Opens a file in the right-side editor (reusing its tab if already open) and scrolls straight to the target block's lines."
-    children: [switchSideEditorTab]
+    children: [switchSideEditorTab, renderMinimap]
     file: subsystems/openFileInSideEditor.yaml
   saveSideEditorFile:
     loc: "side_editor.js:L161-L179"
@@ -54,41 +68,68 @@ subsystems:
   initSideEditor:
     loc: "side_editor.js:L188-L295"
     desc: "Wires the resizable vertical splitter, Ctrl+S save shortcut, and textarea input/scroll listeners for the side editor pane."
-    children: [renderSideEditorTabs, saveSideEditorFile]
+    children: [renderSideEditorTabs, syncEditorGutter, saveSideEditorFile, renderMinimap]
     file: subsystems/initSideEditor.yaml
+  applyUiTheme:
+    loc: "state.js:L78-L91"
+    desc: "Applies light or dark theme, persists preference to localStorage, and updates the theme toggle button label."
+    children: [renderGraphPipeline]
+    file: subsystems/applyUiTheme.yaml
   renderBreadcrumbs:
     loc: "workspace.js:L8-L74"
     desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
     children: [renderGraphPipeline, openFileInSideEditor]
     file: subsystems/renderBreadcrumbs.yaml
+  renderWorkspaceTabs:
+    loc: "workspace.js:L81-L97"
+    desc: "Renders multi-project workspace tabs when opening a folder with .blockide.json, multiple subfolders, or multiple @entry pipelines."
+    children: [activateWorkspaceTab]
+    file: subsystems/renderWorkspaceTabs.yaml
   activateWorkspaceTab:
     loc: "workspace.js:L104-L117"
     desc: Activates a specific workspace tab and renders its entry dataflow graph on the single canvas.
-    children: [renderBreadcrumbs, renderGraphPipeline]
+    children: [renderWorkspaceTabs, renderBreadcrumbs, renderGraphPipeline]
     file: subsystems/activateWorkspaceTab.yaml
   refreshActiveGraphFromDisk:
     loc: "workspace.js:L124-L155"
     desc: Re-reads the active local folder/file or built-in project from disk after a block or side-editor save and re-renders the current scope.
     children: [activateWorkspaceTab, renderBreadcrumbs, renderGraphPipeline]
     file: subsystems/refreshActiveGraphFromDisk.yaml
+  openLocalDiskPath:
+    loc: "workspace.js:L164-L196"
+    desc: "Opens a local folder or file path directly from disk via /api/open-path and renders its workspace tabs & graph."
+    children: [activateWorkspaceTab]
+    file: subsystems/openLocalDiskPath.yaml
   selectBuiltInProject:
     loc: "workspace.js:L203-L222"
     desc: Selects one of the built-in example projects from the Choose Project overlay or top-bar dropdown.
-    children: [renderBreadcrumbs, renderGraphPipeline]
+    children: [renderWorkspaceTabs, renderBreadcrumbs, renderGraphPipeline]
     file: subsystems/selectBuiltInProject.yaml
   initWorkspaceControls:
     loc: "workspace.js:L231-L647"
     desc: "Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox."
-    children: [drawSignalWires, activateWorkspaceTab, refreshActiveGraphFromDisk, selectBuiltInProject, renderBreadcrumbs, renderGraphPipeline]
+    children: [renderMinimap, applyUiTheme, drawSignalWires, openLocalDiskPath, activateWorkspaceTab, refreshActiveGraphFromDisk, selectBuiltInProject, renderBreadcrumbs, renderGraphPipeline]
     file: subsystems/initWorkspaceControls.yaml
 schemas:
-  candRect:
-    type: Object (candRect)
+  pinPair:
+    type: Object (pinPair)
+    fields: [outName, inName, full]
+  splitPinPair:
+    type: Object (pinPair)
+    fields: [outName, inName, full]
+  findFreePinY:
+    type: Object (from findFreePinY)
+    fields: [x1, y1, x2, y2]
+  safeY:
+    type: Object (from findFreePinY)
     fields: [x1, y1, x2, y2]
   drawSignalWires:
-    type: Object (candRect)
+    type: Object (from drawSignalWires)
     fields: [x1, y1, x2, y2]
   wireCount:
+    type: Object (from drawSignalWires)
+    fields: [x1, y1, x2, y2]
+  candRect:
     type: Object (candRect)
     fields: [x1, y1, x2, y2]
   uiState:
@@ -103,12 +144,6 @@ schemas:
   resolveBlockColor:
     type: Object (palette)
     fields: [border, bg, strip, text]
-  entry:
-    type: Object (entry)
-    fields: [commentPrefix, ctrl, decl, types]
-  initThemeAndPacks:
-    type: Object (entry)
-    fields: [commentPrefix, ctrl, decl, types]
-  packCount:
-    type: Object (entry)
-    fields: [commentPrefix, ctrl, decl, types]
+  map:
+    type: Object (map)
+    fields: [ArrowUp, w, W, ArrowDown, s, S, ArrowLeft, a, A, ArrowRight, d, D]

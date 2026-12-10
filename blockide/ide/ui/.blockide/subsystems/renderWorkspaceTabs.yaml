@@ -1,0 +1,13 @@
+subsystem: renderWorkspaceTabs
+loc: "workspace.js:L81-L97"
+desc: "Renders multi-project workspace tabs when opening a folder with .blockide.json, multiple subfolders, or multiple @entry pipelines."
+blocks:
+  escHtml:
+    loc: "state.js:L44-L47"
+    group: "State | Utils"
+    desc: "Escapes HTML special characters (&, <, >) for safe DOM/SVG rendering."
+  activateWorkspaceTab:
+    loc: "workspace.js:L104-L117"
+    subsystem: subsystems/activateWorkspaceTab.yaml
+    group: "Workspace | Tabs"
+    desc: Activates a specific workspace tab and renders its entry dataflow graph on the single canvas.

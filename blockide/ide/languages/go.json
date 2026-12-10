@@ -3,9 +3,9 @@
   "name": "Go",
   "extensions": [".go"],
   "commentPrefix": "//",
-  "fnPattern": "^[ \\t]*func\\s+(?:\\([^)]*\\)\\s*)?([A-Za-z_]\\w*)\\s*\\(([^)]*)\\)[^{]*\\{",
+  "fnPattern": "^[ \\t]*func\\s+(?:\\([^)]*\\)\\s*)?([A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?\\s*\\(([^)]*)\\)[^{]*\\{",
   "mutParamPattern": "\\*",
-  "structPattern": "type\\s+([A-Za-z_]\\w*)\\s+struct\\s*\\{([^}]+)\\}",
+  "structPattern": "type\\s+([A-Za-z_]\\w*)(?:\\[[^\\]]*\\])?\\s+struct\\s*\\{([^}]*)\\}",
   "highlight": {
     "ctrl": ["if", "else", "for", "range", "switch", "case", "default", "return", "break", "continue", "defer", "go", "select", "import", "package"],
     "decl": ["func", "var", "const", "type", "struct", "interface", "map", "chan", "true", "false", "nil"],

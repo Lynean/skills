@@ -13,6 +13,7 @@ blocks:
     desc: "Scrolls the side editor to the target block's line range and selects those exact lines."
   renderMinimap:
     loc: "layout.js:L274-L323"
+    subsystem: subsystems/renderMinimap.yaml
     group: "Layout | Minimap"
     desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
 global_state:

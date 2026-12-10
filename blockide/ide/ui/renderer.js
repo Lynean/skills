@@ -643,9 +643,19 @@ function drawSignalWires(uiState, boxes) {
     const py = nextPortY(env.to, "in");
     const pairs = env.signals.map(splitPinPair);
     const hasDistinct = pairs.some((p) => p.outName !== p.inName);
+    const estW = (arr) => arr.reduce((acc, s) => acc + Math.max(30, s.length * 6.8 + 16), 0) + Math.max(0, arr.length - 1) * 4;
+    const srcW = estW(pairs.map((p) => p.outName));
+    const dstW = estW(pairs.map((p) => p.inName));
+    const availW = b.x - ENV_RAIL_X - 24;
+    const useSingleMapped = hasDistinct && b.col === 0 && (srcW + dstW + 28 > availW);
+    const mappedItems = pairs.map((p) => ({
+      text: p.outName !== p.inName ? `${p.outName} → ${p.inName}` : p.inName,
+      lookup: p.full,
+    }));
     let d = "", startY = py;
     if (b.col === 0) {
-      d = `M ${ENV_RAIL_X} ${py} L ${b.x - 2} ${py}`;
+      const lineStartX = useSingleMapped ? Math.min(ENV_RAIL_X, b.x - estW(mappedItems.map((m) => m.text)) - 20) : ENV_RAIL_X;
+      d = `M ${lineStartX} ${py} L ${b.x - 2} ${py}`;
     } else {
       const earlierBoxes = nodes.map((n) => boxes[n.id]).filter((bx) => bx.col < b.col);
       const clearY = Math.max(py, ...earlierBoxes.map((bx) => bx.y + bx.h)) + 26 + envSkipLane * 22;
@@ -657,11 +667,15 @@ function drawSignalWires(uiState, boxes) {
     svg.appendChild(makeSvgEl("path", { d, class: "svg-wire env", "data-to": env.to, "marker-end": "url(#arrow-env)" }));
     wireCount++;
     if (hasDistinct) {
-      placePinGroup(ENV_RAIL_X + 6, startY - 2, pairs.map((p) => ({ text: p.outName, lookup: p.full })), "env", "pin-out", `env_src_${idx}`, "", env.to);
-      placePinGroup(b.x - 10, py - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "env pin-in-style", "pin-in", `env_dst_${idx}`, "", env.to);
+      if (!useSingleMapped) {
+        placePinGroup(ENV_RAIL_X + 6, startY - 2, pairs.map((p) => ({ text: p.outName, lookup: p.full })), "env", "pin-out", `env_src_${idx}`, "", env.to);
+        placePinGroup(b.x - 10, py - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "env pin-in-style", "pin-in", `env_dst_${idx}`, "", env.to);
+      } else {
+        // Short env wire: keep a single clear "src → param" label directly on the input arrow (no orphan floating row)
+        placePinGroup(b.x - 10, py - 2, mappedItems, "env pin-in-style", "pin-in", `env_dst_${idx}`, "", env.to);
+      }
     } else {
-      placePinGroup(ENV_RAIL_X + 6, startY - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "env", "pin-out", `env_src_${idx}`, "", env.to);
-      if (b.col > 0) placePinGroup(b.x - 10, py - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "env pin-in-style", "pin-in", `env_dst_${idx}`, "", env.to);
+      placePinGroup(b.x - 10, py - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "env pin-in-style", "pin-in", `env_dst_${idx}`, "", env.to);
     }
   });
 

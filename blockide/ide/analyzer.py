@@ -244,6 +244,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
     funcs: dict[str, dict[str, Any]] = {}
     ast_nodes: dict[str, ast.FunctionDef] = {}
     py_bodies: dict[str, str] = {}
+    py_file_lines: dict[str, list[str]] = {}
     py_globals: dict[str, str] = {}
     import_aliases: dict[str, str] = {}
     class_attrs: dict[str, dict[str, str]] = {}
@@ -253,6 +254,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
     for f in files:
         src = f["content"]
         lines = src.splitlines()
+        py_file_lines[f["name"]] = lines
         tree = ast.parse(src, filename=f["name"])
         for node in tree.body:
             if isinstance(node, ast.Import):
@@ -423,11 +425,41 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     return lib_id, ["x"]
             return None, []
 
-        def _record_py_call(call_node: ast.Call, outs: list[str], inside_loop: bool, guard: str = "", is_err: bool = False):
+        py_aliases: dict[str, tuple[str, str]] = {}
+
+        def _resolve_py_alias(root: str, label: str) -> tuple[str, str]:
+            if root in py_aliases:
+                orig_root, orig_label = py_aliases[root]
+                if label == root:
+                    return orig_root, orig_label
+                if label.startswith(root + "."):
+                    return orig_root, orig_label + label[len(root):]
+                return orig_root, orig_label
+            return root, label
+
+        def _extract_rhs_source(val: ast.AST) -> tuple[str, str]:
+            # Support dict.get("key") as well as dict["key"], obj.attr, and simple name aliases
+            if (
+                isinstance(val, ast.Call)
+                and isinstance(val.func, ast.Attribute)
+                and val.func.attr == "get"
+                and val.args
+                and isinstance(val.args[0], ast.Constant)
+                and isinstance(val.args[0].value, str)
+            ):
+                base_root, base_lbl = _py_expr_label(val.func.value)
+                if base_root:
+                    return _resolve_py_alias(base_root, f"{base_lbl}.{val.args[0].value}")
+            root, lbl = _py_expr_label(val)
+            if root:
+                return _resolve_py_alias(root, lbl)
+            return "", ""
+
+        def _record_py_call(call_node: ast.Call, outs: list[str], inside_loop: bool, guard: str = "", guard_root: str = "", is_err: bool = False):
             # Unfold nested inner calls first (e.g. a(b(x))) so chained calls auto-wire!
             callee, cparams = resolve_callee(call_node)
             if not callee:
-                return
+                return False
             args: list[tuple[str, str, str]] = []
             for a_idx, a in enumerate(call_node.args):
                 pname = cparams[a_idx] if a_idx < len(cparams) else f"arg{a_idx}"
@@ -439,48 +471,84 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                         args.append((tmp_var, tmp_var, pname))
                         continue
                 root, label = _py_expr_label(a)
+                if root:
+                    root, label = _resolve_py_alias(root, label)
                 if not root and label:
                     args.append(("__const__", label, pname))
                 elif root:
                     args.append((root, label, pname))
             for kw in call_node.keywords:
                 root, label = _py_expr_label(kw.value)
+                if root:
+                    root, label = _resolve_py_alias(root, label)
                 pname = kw.arg or ""
                 if not root and label:
                     args.append(("__const__", label, pname))
                 elif root:
                     args.append((root, label, pname))
+            for o in outs:
+                py_aliases.pop(o, None)
             calls.append({
                 "callee": callee, "args": args, "outs": outs,
-                "inLoop": inside_loop, "guard": guard, "isError": is_err,
+                "inLoop": inside_loop, "guard": guard, "guardRoot": guard_root, "isError": is_err,
             })
+            return True
 
-        def walk_stmts(stmts: list[ast.stmt], inside_loop: bool = False, guard: str = "", is_err: bool = False):
+        def walk_stmts(stmts: list[ast.stmt], inside_loop: bool = False, guard: str = "", guard_root: str = "", is_err: bool = False):
             for st in stmts:
                 if isinstance(st, (ast.While, ast.For)):
-                    walk_stmts(st.body, inside_loop=True, guard=guard, is_err=is_err)
+                    walk_stmts(st.body, inside_loop=True, guard=guard, guard_root=guard_root, is_err=is_err)
+                elif isinstance(st, ast.With):
+                    walk_stmts(st.body, inside_loop=inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
                 elif isinstance(st, ast.If):
                     cond_str = ast.unparse(st.test) if hasattr(ast, "unparse") else "cond"
-                    if len(cond_str) > 26:
-                        cond_str = cond_str[:24] + "…"
-                    walk_stmts(st.body, inside_loop=inside_loop, guard=f"if {cond_str}", is_err=is_err)
+                    # Check for optional `# @if <natural condition>` comment on the line immediately above
+                    py_if_desc = ""
+                    src_lines = py_file_lines.get(funcs[fname].get("file", ""), [])
+                    if src_lines and 1 <= st.lineno - 1 <= len(src_lines):
+                        prev_ln = src_lines[st.lineno - 2].strip()
+                        im = re.match(r"^#\s*@if\b[:\s-]*(.*)$", prev_ln, re.I)
+                        if im and im.group(1).strip():
+                            py_if_desc = im.group(1).strip()
+                    if py_if_desc:
+                        guard_lbl = f"if {py_if_desc}"
+                    else:
+                        if len(cond_str) > 36:
+                            cond_str = cond_str[:34] + "…"
+                        guard_lbl = f"if {cond_str}"
+                    # Extract root identifier for Enable wire tracing
+                    m_gr = re.match(r"^(?:not\s+)?([A-Za-z_]\w*)", cond_str.strip())
+                    g_root = m_gr.group(1) if m_gr else ""
+                    if g_root in py_aliases:
+                        g_root = py_aliases[g_root][0]
+                    walk_stmts(st.body, inside_loop=inside_loop, guard=guard_lbl, guard_root=g_root, is_err=is_err)
                     if st.orelse:
-                        walk_stmts(st.orelse, inside_loop=inside_loop, guard=f"else", is_err=is_err)
+                        walk_stmts(st.orelse, inside_loop=inside_loop, guard="else", guard_root=g_root, is_err=is_err)
                 elif isinstance(st, ast.Try):
                     walk_stmts(st.body, inside_loop=inside_loop, guard=guard, is_err=False)
                     for h in st.handlers:
                         exc_name = ast.unparse(h.type) if (h.type and hasattr(ast, "unparse")) else "error"
                         walk_stmts(h.body, inside_loop=inside_loop, guard=f"on {exc_name}", is_err=True)
-                elif isinstance(st, ast.Assign) and isinstance(st.value, ast.Call):
+                elif isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
+                    targets = st.targets if isinstance(st, ast.Assign) else [st.target]
                     outs: list[str] = []
-                    for t in st.targets:
+                    for t in targets:
                         if isinstance(t, ast.Name):
                             outs.append(t.id)
                         elif isinstance(t, (ast.Tuple, ast.List)):
                             outs.extend(e.id for e in t.elts if isinstance(e, ast.Name))
-                    _record_py_call(st.value, outs, inside_loop, guard=guard, is_err=is_err)
+                    recorded = False
+                    if isinstance(st.value, ast.Call):
+                        recorded = _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
+                    if not recorded and outs:
+                        # Track dict/attr/name unpacking (e.g. `train_bits = dataset_bundle["train_bits"]`)
+                        src_root, src_lbl = _extract_rhs_source(st.value)
+                        if src_root:
+                            for o in outs:
+                                if o != src_root:
+                                    py_aliases[o] = (src_root, src_lbl)
                 elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
-                    _record_py_call(st.value, [], inside_loop, guard=guard, is_err=is_err)
+                    _record_py_call(st.value, [], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
 
         walk_stmts(fnode.body, inside_loop=False)
         if len(calls) >= 2 or (len(calls) == 1 and calls[0]["callee"].endswith(".forward")):

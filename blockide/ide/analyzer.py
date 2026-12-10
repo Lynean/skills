@@ -902,7 +902,10 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
 
     alias_pat = re.compile(r"^(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)")
 
-    for fname, body in bodies.items():
+    cell_cmt_pat = re.compile(r"^(?://|#|/\*|--)\s*@cell\b[:\s-]*(.*)$", re.I)
+    decl_var_pat = re.compile(r"^(?:const|let|var)\s+(?:\{([^}]+)\}|([A-Za-z_]\w*))\s*=")
+
+    for fname, body in list(bodies.items()):
         calls: list[dict[str, Any]] = []
         local_aliases: dict[str, str] = {}
         in_loop = False
@@ -913,15 +916,112 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
         guard_depth = 0
         pending_if_desc = ""
         if_cmt_pat = re.compile(r"^(?://|#|/\*|--)\s*@if\b[:\s-]*(.*)$", re.I)
-        for raw_line in body.splitlines():
+
+        parent_meta = funcs[fname]
+        parent_start_ln = parent_meta.get("startLine", 1)
+        available_vars: set[str] = {_clean_param_name(p) for p in parent_meta.get("params", []) if _clean_param_name(p)}
+        current_cell: dict[str, Any] | None = None
+        cell_counter = 0
+
+        def _flush_inline_cell() -> None:
+            nonlocal current_cell
+            if not current_cell:
+                return
+            code_lines = [l for l in current_cell["lines"] if l.strip()]
+            if not current_cell["had_call"] and len(code_lines) >= 2:
+                cell_body = "\n".join(current_cell["lines"])
+                cid = f"{fname}__cell_{current_cell['index']}"
+                # Inputs: previously available variables referenced in this cell (capped at 4 for clean pins)
+                in_vars: list[str] = []
+                for v in sorted(available_vars):
+                    if v not in current_cell["outs"] and re.search(rf"\b{re.escape(v)}\b", cell_body):
+                        in_vars.append(v)
+                in_vars = in_vars[:4]
+                out_vars = [v for v in current_cell["outs"] if v not in ("err", "e", "i", "idx")][:4]
+                funcs[cid] = {
+                    "id": cid,
+                    "title": current_cell["desc"],
+                    "file": parent_meta.get("file", ""),
+                    "filePath": parent_meta.get("filePath", ""),
+                    "startLine": current_cell["start_ln"],
+                    "endLine": current_cell["end_ln"],
+                    "params": in_vars,
+                    "outs": out_vars,
+                    "code": cell_body,
+                    "editableSource": cell_body,
+                    "desc": f"Inline @cell inside {fname}().",
+                    "examples": [],
+                    "notes": [],
+                    "group": parent_meta.get("group"),
+                    "color": "teal",
+                    "entry": False,
+                    "reads": [],
+                    "writes": [],
+                    "readLabels": {},
+                    "writeLabels": {},
+                    "ioDocs": {},
+                    "triggers": [],
+                    "metaStartLine": current_cell["start_ln"],
+                    "isSynthetic": True,
+                }
+                bodies[cid] = cell_body
+                calls.append({
+                    "callee": cid,
+                    "args": [(v, v, v) for v in in_vars],
+                    "outs": out_vars,
+                    "inLoop": False,
+                    "guard": "",
+                    "guardRoot": "",
+                    "isError": False,
+                })
+                available_vars.update(out_vars)
+            else:
+                available_vars.update(current_cell["outs"])
+            current_cell = None
+
+        for line_offset, raw_line in enumerate(body.splitlines()):
+            abs_ln = parent_start_ln + line_offset
             line = raw_line.strip()
             if not line:
+                if current_cell is not None:
+                    current_cell["lines"].append(raw_line)
                 continue
             if line.startswith("//") or line.startswith("/*") or line.startswith("#") or line.startswith("--"):
+                cm = cell_cmt_pat.match(line)
+                if cm:
+                    _flush_inline_cell()
+                    cell_counter += 1
+                    cdesc = re.sub(r"\*/\s*$", "", cm.group(1) or "").strip() or f"Step {cell_counter}"
+                    current_cell = {
+                        "index": cell_counter,
+                        "desc": cdesc,
+                        "start_ln": abs_ln,
+                        "end_ln": abs_ln,
+                        "lines": [raw_line],
+                        "had_call": False,
+                        "outs": [],
+                    }
+                    continue
                 im = if_cmt_pat.match(line)
                 if im:
                     pending_if_desc = re.sub(r"\*/\s*$", "", im.group(1) or "").strip()
+                if current_cell is not None:
+                    current_cell["lines"].append(raw_line)
+                    current_cell["end_ln"] = abs_ln
                 continue
+            if current_cell is not None:
+                current_cell["lines"].append(raw_line)
+                current_cell["end_ln"] = abs_ln
+            dm_var = decl_var_pat.match(line)
+            if dm_var:
+                new_vs = [x.strip().split(":")[0].strip() for x in dm_var.group(1).split(",") if x.strip()] if dm_var.group(1) else [dm_var.group(2)]
+                for nv in new_vs:
+                    if re.match(r"^[A-Za-z_]\w*$", nv):
+                        if current_cell is not None:
+                            if nv not in current_cell["outs"]:
+                                current_cell["outs"].append(nv)
+                        else:
+                            available_vars.add(nv)
             am = alias_pat.match(line)
             if am and am.group(1) != am.group(2):
                 local_aliases[am.group(1)] = am.group(2)
@@ -970,6 +1070,8 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
 
             m = call_line_pat.search(line)
             if m and m.group(2) in known and m.group(2) != fname:
+                if current_cell is not None:
+                    current_cell["had_call"] = True
                 lhs = m.group(1).strip()
                 callee = m.group(2)
                 raw_args = _split_args(m.group(3))
@@ -979,10 +1081,13 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                     outs = [lhs]
                 args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
                 calls.append({"callee": callee, "args": args, "outs": outs, "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
+                available_vars.update(outs)
                 continue
 
             mb = bare_call_pat.match(line)
             if mb and mb.group(1) in known and mb.group(1) != fname:
+                if current_cell is not None:
+                    current_cell["had_call"] = True
                 callee = mb.group(1)
                 raw_args = _split_args(mb.group(2))
                 args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
@@ -993,9 +1098,13 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             for mi in re.finditer(r"\b([A-Za-z_]\w*)\s*\(([^()]*)\)", line):
                 callee = mi.group(1)
                 if callee in known and callee != fname:
+                    if current_cell is not None:
+                        current_cell["had_call"] = True
                     raw_args = _split_args(mi.group(2))
                     args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
                     calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
+
+        _flush_inline_cell()
 
         is_top_main = fname in ("main", "app_main") or funcs[fname].get("entry")
         if len(calls) >= 2 or (len(calls) == 1 and is_top_main):

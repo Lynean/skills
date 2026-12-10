@@ -13,6 +13,7 @@ function setHoverFocus(uiState, nid) {
   const stage = document.getElementById("stage");
   const svg = document.getElementById("wireSvg");
   const wires = document.querySelectorAll("#wireSvg .svg-wire, #wireSvg circle");
+  const groupEls = document.querySelectorAll("#wireSvg .group-box, #wireSvg .group-label");
   const pins = document.querySelectorAll("#labelLayer .signal-group");
   const cards = Object.values(uiState.nodeElements);
 
@@ -20,23 +21,39 @@ function setHoverFocus(uiState, nid) {
     stage.classList.remove("has-hover");
     cards.forEach((c) => c.classList.remove("hovered", "hover-neighbor"));
     wires.forEach((w) => w.classList.remove("hover-wire"));
+    groupEls.forEach((g) => g.classList.remove("hover-group"));
     pins.forEach((p) => p.classList.remove("hover-pin"));
     const activeHoverId = null;
     return activeHoverId;
   }
 
   stage.classList.add("has-hover");
+  const isGroupHover = typeof nid === "string" && nid.startsWith("__group__:");
+  const targetGroup = isGroupHover ? nid.slice("__group__:".length) : "";
+  const focusIds = new Set();
+  if (isGroupHover && uiState.currentGraph) {
+    (uiState.currentGraph.nodes || []).forEach((n) => {
+      if (n.group === targetGroup) focusIds.add(n.id);
+    });
+  } else {
+    focusIds.add(nid);
+  }
+
+  groupEls.forEach((g) => {
+    g.classList.toggle("hover-group", isGroupHover && g.getAttribute("data-group") === targetGroup);
+  });
+
   const neighbors = new Set();
   const promotedWires = [];
   wires.forEach((w) => {
     const f = w.getAttribute("data-from");
     const t = w.getAttribute("data-to");
-    const connected = f === nid || t === nid;
+    const connected = focusIds.has(f) || focusIds.has(t);
     w.classList.toggle("hover-wire", connected);
     if (connected) {
       promotedWires.push(w);
-      if (f && f !== nid) neighbors.add(f);
-      if (t && t !== nid) neighbors.add(t);
+      if (f && !focusIds.has(f)) neighbors.add(f);
+      if (t && !focusIds.has(t)) neighbors.add(t);
     }
   });
   // Bring highlighted wires & junction dots to the front of the SVG layer while hovered
@@ -44,12 +61,12 @@ function setHoverFocus(uiState, nid) {
   pins.forEach((p) => {
     const f = p.dataset.from;
     const t = p.dataset.to;
-    p.classList.toggle("hover-pin", f === nid || t === nid);
+    p.classList.toggle("hover-pin", focusIds.has(f) || focusIds.has(t));
   });
   cards.forEach((c) => {
     const id = c.dataset.nid;
-    c.classList.toggle("hovered", id === nid);
-    c.classList.toggle("hover-neighbor", neighbors.has(id));
+    c.classList.toggle("hovered", focusIds.has(id));
+    c.classList.toggle("hover-neighbor", !focusIds.has(id) && neighbors.has(id));
   });
   const activeHoverId = nid;
   return activeHoverId;
@@ -535,12 +552,26 @@ function drawSignalWires(uiState, boxes) {
         }
       }
       placedGroupRects.push({ x1: gx1, y1: gy1, x2: gx2, y2: gy2 });
-      svg.appendChild(makeSvgEl("rect", {
+      const gRect = makeSvgEl("rect", {
         x: gx1, y: gy1, width: Math.max(40, gx2 - gx1), height: Math.max(40, gy2 - gy1), rx: 8,
+        class: "group-box", "data-group": gLabel,
         fill: dark ? "rgba(30,41,59,0.28)" : "rgba(255,255,255,0.42)",
         stroke: dark ? "#f87171" : "#dc2626", "stroke-width": 1.4, "stroke-dasharray": "6 4",
-      }));
-      svg.appendChild(makeSvgEl("text", { x: gx1 + 12, y: gy1 + 16, fill: dark ? "#fca5a5" : "#b91c1c", "font-size": 10.5, "font-weight": 700 }, gLabel));
+      });
+      const gText = makeSvgEl("text", {
+        x: gx1 + 12, y: gy1 + 16, class: "group-label", "data-group": gLabel,
+        fill: dark ? "#fca5a5" : "#b91c1c", "font-size": 10.5, "font-weight": 700,
+      }, gLabel);
+      const enterGroup = () => setHoverFocus(uiState, `__group__:${gLabel}`);
+      const leaveGroup = () => {
+        if (uiState.hoveredNodeId === `__group__:${gLabel}`) setHoverFocus(uiState, null);
+      };
+      gRect.addEventListener("mouseenter", enterGroup);
+      gRect.addEventListener("mouseleave", leaveGroup);
+      gText.addEventListener("mouseenter", enterGroup);
+      gText.addEventListener("mouseleave", leaveGroup);
+      svg.appendChild(gRect);
+      svg.appendChild(gText);
     });
   });
 

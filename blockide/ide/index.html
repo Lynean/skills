@@ -276,9 +276,12 @@
     .svg-wire.hover-wire { stroke-width: 2.8px !important; opacity: 1 !important; }
 
     /* Hover focus mode: dim non-connected to dark gray + semi-transparent, bring highlighted forward */
+    .group-box, .group-label { pointer-events: auto; transition: opacity 0.12s, stroke-width 0.12s; }
     .stage.has-hover svg#wireSvg { z-index: 20; }
-    .stage.has-hover svg#wireSvg rect,
-    .stage.has-hover svg#wireSvg text { opacity: 0.22; }
+    .stage.has-hover svg#wireSvg rect:not(.hover-group),
+    .stage.has-hover svg#wireSvg text:not(.hover-group) { opacity: 0.18; }
+    .stage.has-hover svg#wireSvg rect.hover-group { opacity: 1 !important; stroke-width: 2.2 !important; }
+    .stage.has-hover svg#wireSvg text.hover-group { opacity: 1 !important; }
     .stage.has-hover .block-card:not(.hovered):not(.hover-neighbor) {
       opacity: 0.25; filter: grayscale(100%) brightness(0.65); z-index: 5;
     }

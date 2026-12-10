@@ -262,6 +262,14 @@ async function initWorkspaceControls(uiState) {
     applyViewportTransform();
   };
 
+  const btnViewMode = document.getElementById("btnViewMode");
+  if (btnViewMode) {
+    btnViewMode.addEventListener("click", () => {
+      uiState.viewMode = uiState.viewMode === "flow" ? "dataflow" : "flow";
+      btnViewMode.textContent = uiState.viewMode === "flow" ? "View: Flow" : "View: Dataflow";
+      if (uiState.currentGraph) renderGraphPipeline(uiState, uiState.currentGraph.id);
+    });
+  }
   document.getElementById("btnTheme").addEventListener("click", () => applyUiTheme(uiState, isDarkTheme() ? "light" : "dark"));
   document.getElementById("btnZoomIn").addEventListener("click", () => applyZoom(uiState.zoomLevel + 0.14));
   document.getElementById("btnZoomOut").addEventListener("click", () => applyZoom(uiState.zoomLevel - 0.14));

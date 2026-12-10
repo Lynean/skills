@@ -5,6 +5,7 @@ from Python, JS, and C source files on disk, and runs real sandbox verification 
 """
 import argparse
 import http.server
+import importlib
 import json
 import os
 import subprocess
@@ -16,8 +17,35 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "ide"))
-from analyzer import analyze_project, load_language_packs, write_skeleton_dir  # noqa: E402
+import analyzer as _analyzer_mod  # noqa: E402
 from spec_runner import verify_project_blocks  # noqa: E402
+
+_ANALYZER_PATH = Path(_analyzer_mod.__file__).resolve()
+_ANALYZER_MTIME = _ANALYZER_PATH.stat().st_mtime
+
+
+def _fresh_analyzer():
+    global _ANALYZER_MTIME
+    try:
+        mt = _ANALYZER_PATH.stat().st_mtime
+        if mt != _ANALYZER_MTIME:
+            importlib.reload(_analyzer_mod)
+            _ANALYZER_MTIME = mt
+    except Exception:
+        pass
+    return _analyzer_mod
+
+
+def analyze_project(*args, **kwargs):
+    return _fresh_analyzer().analyze_project(*args, **kwargs)
+
+
+def load_language_packs(*args, **kwargs):
+    return _fresh_analyzer().load_language_packs(*args, **kwargs)
+
+
+def write_skeleton_dir(*args, **kwargs):
+    return _fresh_analyzer().write_skeleton_dir(*args, **kwargs)
 
 PROJECTS = {
     "blockide_ui": {

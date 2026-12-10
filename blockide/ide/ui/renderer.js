@@ -171,8 +171,9 @@ function buildBlockCards(uiState, graph, layoutCols) {
     const fn = funcs[n.fn] || {};
     const isSub = Boolean(fn.isSubsystem);
     const isLib = Boolean(fn.isLibrary);
+    const isInline = Boolean(n.isInline || fn.isInline);
     const card = document.createElement("div");
-    card.className = `block-card ${isSub ? "subsystem" : isLib ? "library" : "leaf"}`;
+    card.className = `block-card ${isSub ? "subsystem" : isLib ? "library" : "leaf"}${isInline ? " inline-step" : ""}`;
     card.dataset.nid = n.id;
     card.dataset.fn = n.fn;
 
@@ -240,9 +241,10 @@ function buildBlockCards(uiState, graph, layoutCols) {
       ? `<div>${n.triggers.map((t) => `<span class="trigger-chip">TRIGGER: ${escHtml(t)}</span>`).join(" ")}</div>`
       : "";
 
+    const stepHtml = n.stepOrder ? `<span class="step-badge">#${n.stepOrder}</span>` : "";
     card.innerHTML = `
       <div class="block-top-strip">
-        <span>${vBadge}${isSub ? "SUBSYSTEM" : isLib ? "LIB: " + escHtml(fn.libPkg || "library") : escHtml(fn.file || "block")}</span>
+        <span>${stepHtml}${vBadge}${isSub ? "SUBSYSTEM" : isLib ? "LIB: " + escHtml(fn.libPkg || "library") : isInline ? "INLINE" : escHtml(fn.file || "block")}</span>
         <span class="exp-chevron">expand</span>
       </div>
       <div class="block-summary">
@@ -481,6 +483,30 @@ function drawSignalWires(uiState, boxes) {
     maxY = Math.max(maxY, b.y + b.h + 140);
   });
   const stage = document.getElementById("stage");
+  // In Flow view, draw crisp execution-order arrows (#1 -> #2 -> #3 ...)
+  if (uiState.viewMode === "flow" && nodes.length >= 2) {
+    const ordered = [...nodes].sort((a, b) => (a.stepOrder || 0) - (b.stepOrder || 0));
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const a = boxes[ordered[i].id], b = boxes[ordered[i + 1].id];
+      if (!a || !b) continue;
+      let d = "";
+      if (a.col === b.col) {
+        const cx = a.x + a.w / 2;
+        d = `M ${cx} ${a.y + a.h} L ${cx} ${b.y - 2}`;
+      } else {
+        const sx = a.x + a.w, sy = a.y + a.h / 2;
+        const tx = b.x - 2, ty = b.y + b.h / 2;
+        const mx = (sx + tx) / 2;
+        d = `M ${sx} ${sy} L ${mx} ${sy} L ${mx} ${ty} L ${tx} ${ty}`;
+      }
+      svg.appendChild(makeSvgEl("path", {
+        d, class: "svg-wire seq-flow", "data-from": ordered[i].id, "data-to": ordered[i + 1].id,
+        "marker-end": "url(#arrow-env)",
+      }));
+      wireCount++;
+    }
+  }
+
   stage.style.width = `${maxX}px`;
   stage.style.height = `${maxY}px`;
   svg.setAttribute("width", maxX);
@@ -573,6 +599,31 @@ function drawSignalWires(uiState, boxes) {
       svg.appendChild(gRect);
       svg.appendChild(gText);
     });
+  });
+
+  // @cell Drawing amber dashed LOOP containers around blocks inside for/while loops
+  const loopBuckets = {};
+  nodes.forEach((n) => {
+    if (!n.inLoop || !boxes[n.id]) return;
+    const lKey = n.loopHeader || "loop";
+    if (!loopBuckets[lKey]) loopBuckets[lKey] = [];
+    loopBuckets[lKey].push({ id: n.id, box: boxes[n.id] });
+  });
+  Object.entries(loopBuckets).forEach(([lHeader, items]) => {
+    const lx1 = Math.min(...items.map((c) => c.box.x)) - 14;
+    const ly1 = Math.min(...items.map((c) => c.box.y)) - 22;
+    const lx2 = Math.max(...items.map((c) => c.box.x + c.box.w)) + 14;
+    const ly2 = Math.max(...items.map((c) => c.box.y + c.box.h)) + 14;
+    svg.appendChild(makeSvgEl("rect", {
+      x: lx1, y: ly1, width: Math.max(40, lx2 - lx1), height: Math.max(40, ly2 - ly1), rx: 8,
+      class: "loop-box",
+      fill: dark ? "rgba(217,119,6,0.08)" : "rgba(217,119,6,0.07)",
+      stroke: "#d97706", "stroke-width": 1.6, "stroke-dasharray": "5 3",
+    }));
+    svg.appendChild(makeSvgEl("text", {
+      x: lx1 + 10, y: ly1 + 14, class: "loop-label",
+      fill: dark ? "#fbbf24" : "#b45309", "font-size": 10, "font-weight": 700,
+    }, `LOOP: ${lHeader}`));
   });
 
   const bundleEdges = (rawEdges) => {
@@ -915,6 +966,30 @@ function drawSignalWires(uiState, boxes) {
     placePinGroup(tx, b.y - 6, [{ text: lbl, lookup: e.sourceLabel || e.label }], "enable", "pin-top", `en_${idx}`, e.from, e.to, false);
   });
 
+  // In Flow view, draw crisp execution-order arrows (#1 -> #2 -> #3 ...)
+  if (uiState.viewMode === "flow" && nodes.length >= 2) {
+    const ordered = [...nodes].sort((a, b) => (a.stepOrder || 0) - (b.stepOrder || 0));
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const a = boxes[ordered[i].id], b = boxes[ordered[i + 1].id];
+      if (!a || !b) continue;
+      let d = "";
+      if (a.col === b.col) {
+        const cx = a.x + a.w / 2;
+        d = `M ${cx} ${a.y + a.h} L ${cx} ${b.y - 2}`;
+      } else {
+        const sx = a.x + a.w, sy = a.y + a.h / 2;
+        const tx = b.x - 2, ty = b.y + b.h / 2;
+        const mx = (sx + tx) / 2;
+        d = `M ${sx} ${sy} L ${mx} ${sy} L ${mx} ${ty} L ${tx} ${ty}`;
+      }
+      svg.appendChild(makeSvgEl("path", {
+        d, class: "svg-wire seq-flow", "data-from": ordered[i].id, "data-to": ordered[i + 1].id,
+        "marker-end": "url(#arrow-env)",
+      }));
+      wireCount++;
+    }
+  }
+
   stage.style.width = `${maxX}px`;
   stage.style.height = `${maxY}px`;
   svg.setAttribute("width", maxX);
@@ -959,7 +1034,14 @@ function renderGraphPipeline(uiState, graphId) {
   const graph = uiState.currentAnalysis.graphs[graphId];
   uiState.currentGraph = graph;
   const forwardEdges = graph.edges.filter((e) => !e.feedback && !e.storeRole && !e.enableEdge);
-  const layoutCols = computeTopologicalCols(graph.nodes, forwardEdges);
+  let layoutCols;
+  if (uiState.viewMode === "flow") {
+    const ordered = [...graph.nodes].sort((a, b) => (a.stepOrder || 0) - (b.stepOrder || 0));
+    layoutCols = [];
+    for (let i = 0; i < ordered.length; i += 4) layoutCols.push(ordered.slice(i, i + 4));
+  } else {
+    layoutCols = computeTopologicalCols(graph.nodes, forwardEdges);
+  }
   uiState.layoutCols = layoutCols;
   const cardCount = buildBlockCards(uiState, graph, layoutCols);
   const boxes = reflowBlockPositions(uiState);

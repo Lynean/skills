@@ -588,7 +588,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 return _resolve_py_alias(root, lbl)
             return "", ""
 
-        def _record_py_call(call_node: ast.Call, outs: list[str], inside_loop: bool, guard: str = "", guard_root: str = "", is_err: bool = False):
+        def _record_py_call(call_node: ast.Call, outs: list[str], inside_loop: bool, guard: str = "", guard_root: str = "", is_err: bool = False, loop_hdr: str = ""):
             # Unfold nested inner calls first (e.g. a(b(x))) so chained calls auto-wire!
             callee, cparams = resolve_callee(call_node)
             if not callee:
@@ -609,7 +609,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     inner_callee, _ = resolve_callee(a)
                     if inner_callee:
                         tmp_var = f"_chain_{len(calls)}"
-                        _record_py_call(a, [tmp_var], inside_loop, guard=guard, is_err=is_err)
+                        _record_py_call(a, [tmp_var], inside_loop, guard=guard, is_err=is_err, loop_hdr=loop_hdr)
                         args.append((tmp_var, tmp_var, pname))
                         continue
                 root, label = _py_expr_label(a)
@@ -632,18 +632,113 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 py_aliases.pop(o, None)
             calls.append({
                 "callee": callee, "args": args, "outs": outs,
-                "inLoop": inside_loop, "guard": guard, "guardRoot": guard_root, "isError": is_err,
+                "inLoop": inside_loop, "loopHeader": loop_hdr, "guard": guard, "guardRoot": guard_root, "isError": is_err,
                 "lineno": getattr(call_node, "lineno", 0),
             })
             return True
 
-        def walk_stmts(stmts: list[ast.stmt], inside_loop: bool = False, guard: str = "", guard_root: str = "", is_err: bool = False):
+        inline_step_counter = 0
+        fn_src_lines = py_file_lines.get(funcs[fname].get("file", ""), [])
+
+        def _flush_py_inline(buf: list[ast.stmt], inside_loop: bool, guard: str, guard_root: str, is_err: bool, loop_hdr: str) -> None:
+            nonlocal inline_step_counter
+            if not buf or not fn_src_lines:
+                buf.clear()
+                return
+            s_ln = getattr(buf[0], "lineno", 0)
+            e_ln = getattr(buf[-1], "end_lineno", s_ln)
+            span = (e_ln - s_ln) + 1
+            # Only create an inline block for meaningful multi-statement or multi-line blocks (avoid noisy 1-line boxes)
+            if len(buf) < 2 and span < 3:
+                buf.clear()
+                return
+            cell_lines = fn_src_lines[s_ln - 1 : min(e_ln, len(fn_src_lines))]
+            cell_body = "\n".join(cell_lines)
+            out_vars: list[str] = []
+            in_vars: list[str] = []
+            for st in buf:
+                if isinstance(st, ast.Assign):
+                    for t in st.targets:
+                        if isinstance(t, ast.Name) and t.id not in out_vars and t.id != "_":
+                            out_vars.append(t.id)
+                elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                    if st.target.id not in out_vars and st.target.id != "_":
+                        out_vars.append(st.target.id)
+                elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name):
+                    if st.target.id not in out_vars:
+                        out_vars.append(st.target.id)
+            out_set = set(out_vars)
+            for st in buf:
+                for sub in ast.walk(st):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                        v = sub.id
+                        if v not in out_set and v not in in_vars and v not in ("self", "True", "False", "None", "len", "int", "float", "str", "bool", "dict", "list", "range", "sum", "min", "max"):
+                            if v in funcs[fname].get("params", []) or any(v in c.get("outs", []) for c in calls) or v in py_aliases:
+                                in_vars.append(v)
+            in_vars = in_vars[:4]
+            out_vars = out_vars[:4]
+            inline_step_counter += 1
+            cid = f"{fname}__step_{inline_step_counter}"
+            title = f"Set {', '.join(out_vars[:2])}" if out_vars else f"Inline Step {inline_step_counter}"
+            funcs[cid] = {
+                "id": cid,
+                "title": title,
+                "file": funcs[fname].get("file", ""),
+                "filePath": funcs[fname].get("filePath", ""),
+                "startLine": s_ln,
+                "endLine": e_ln,
+                "params": in_vars,
+                "outs": out_vars,
+                "code": cell_body,
+                "editableSource": cell_body,
+                "desc": f"Inline statements (L{s_ln}-L{e_ln}) inside {fname}().",
+                "examples": [],
+                "notes": [],
+                "group": funcs[fname].get("group"),
+                "color": "slate",
+                "entry": False,
+                "reads": [],
+                "writes": [],
+                "readLabels": {},
+                "writeLabels": {},
+                "ioDocs": {},
+                "triggers": [],
+                "metaStartLine": s_ln,
+                "isSynthetic": True,
+                "isInline": True,
+            }
+            py_bodies[cid] = cell_body
+            args = []
+            for v in in_vars:
+                r, l = _resolve_py_alias(v, v)
+                args.append((r, l, v))
+            calls.append({
+                "callee": cid,
+                "args": args,
+                "outs": out_vars,
+                "inLoop": inside_loop,
+                "loopHeader": loop_hdr,
+                "guard": guard,
+                "guardRoot": guard_root,
+                "isError": is_err,
+                "lineno": s_ln,
+            })
+            buf.clear()
+
+        def walk_stmts(stmts: list[ast.stmt], inside_loop: bool = False, guard: str = "", guard_root: str = "", is_err: bool = False, loop_hdr: str = ""):
+            inline_buf: list[ast.stmt] = []
             for st in stmts:
                 if isinstance(st, ast.For):
+                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                    tgt_s = ast.unparse(st.target) if hasattr(ast, "unparse") else "item"
+                    iter_s = ast.unparse(st.iter) if hasattr(ast, "unparse") else "items"
+                    next_lh = f"for {tgt_s} in {iter_s}"
+                    if len(next_lh) > 44:
+                        next_lh = next_lh[:42] + "…"
                     # Capture calls in `for x in fn(...):` and alias loop target to iterable root
                     if isinstance(st.iter, ast.Call):
                         iter_outs = [st.target.id] if isinstance(st.target, ast.Name) else []
-                        _record_py_call(st.iter, iter_outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
+                        _record_py_call(st.iter, iter_outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
                     else:
                         # Handle `for block in self.blocks:` where `self.blocks = nn.ModuleList([TransformerBlock(...) for ...])`
                         if (
@@ -666,12 +761,19 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                                 for elt in st.target.elts:
                                     if isinstance(elt, ast.Name) and elt.id != it_root:
                                         py_aliases[elt.id] = (it_root, it_lbl)
-                    walk_stmts(st.body, inside_loop=True, guard=guard, guard_root=guard_root, is_err=is_err)
+                    walk_stmts(st.body, inside_loop=True, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=next_lh)
                 elif isinstance(st, ast.While):
-                    walk_stmts(st.body, inside_loop=True, guard=guard, guard_root=guard_root, is_err=is_err)
+                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                    test_s = ast.unparse(st.test) if hasattr(ast, "unparse") else "cond"
+                    next_lh = f"while {test_s}"
+                    if len(next_lh) > 44:
+                        next_lh = next_lh[:42] + "…"
+                    walk_stmts(st.body, inside_loop=True, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=next_lh)
                 elif isinstance(st, ast.With):
-                    walk_stmts(st.body, inside_loop=inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
+                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                    walk_stmts(st.body, inside_loop=inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
                 elif isinstance(st, ast.If):
+                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
                     cond_str = ast.unparse(st.test) if hasattr(ast, "unparse") else "cond"
                     # Check for optional `# @if <natural condition>` comment on the line immediately above
                     py_if_desc = ""
@@ -692,14 +794,15 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     g_root = m_gr.group(1) if m_gr else ""
                     if g_root in py_aliases:
                         g_root = py_aliases[g_root][0]
-                    walk_stmts(st.body, inside_loop=inside_loop, guard=guard_lbl, guard_root=g_root, is_err=is_err)
+                    walk_stmts(st.body, inside_loop=inside_loop, guard=guard_lbl, guard_root=g_root, is_err=is_err, loop_hdr=loop_hdr)
                     if st.orelse:
-                        walk_stmts(st.orelse, inside_loop=inside_loop, guard="else", guard_root=g_root, is_err=is_err)
+                        walk_stmts(st.orelse, inside_loop=inside_loop, guard="else", guard_root=g_root, is_err=is_err, loop_hdr=loop_hdr)
                 elif isinstance(st, ast.Try):
-                    walk_stmts(st.body, inside_loop=inside_loop, guard=guard, is_err=False)
+                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                    walk_stmts(st.body, inside_loop=inside_loop, guard=guard, is_err=False, loop_hdr=loop_hdr)
                     for h in st.handlers:
                         exc_name = ast.unparse(h.type) if (h.type and hasattr(ast, "unparse")) else "error"
-                        walk_stmts(h.body, inside_loop=inside_loop, guard=f"on {exc_name}", is_err=True)
+                        walk_stmts(h.body, inside_loop=inside_loop, guard=f"on {exc_name}", is_err=True, loop_hdr=loop_hdr)
                 elif isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
                     targets = st.targets if isinstance(st, ast.Assign) else [st.target]
                     outs: list[str] = []
@@ -712,28 +815,45 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             outs.extend(e.id for e in t.elts if isinstance(e, ast.Name))
                     recorded = False
                     if isinstance(st.value, ast.Call):
-                        recorded = _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
+                        if resolve_callee(st.value)[0]:
+                            _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                        recorded = _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
                     if not recorded:
                         # Catch known calls wrapped inside container expressions (e.g. `nn.ModuleList([TransformerBlock(...) for ...])`)
                         for sub_c in ast.walk(st.value):
                             if isinstance(sub_c, ast.Call) and sub_c is not st.value:
-                                if _record_py_call(sub_c, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err):
+                                if resolve_callee(sub_c)[0]:
+                                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                                if _record_py_call(sub_c, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr):
                                     recorded = True
                                     break
-                    if not recorded and outs:
-                        # Track dict/attr/name unpacking (e.g. `train_bits = dataset_bundle["train_bits"]`)
+                    if not recorded:
+                        # Track simple dict/attr unpacking aliases without creating noisy boxes; buffer real inline work
                         src_root, src_lbl = _extract_rhs_source(st.value)
-                        if src_root:
+                        is_simple_alias = bool(src_root and isinstance(st.value, (ast.Name, ast.Subscript, ast.Attribute)) and getattr(st, "end_lineno", st.lineno) == st.lineno)
+                        if src_root and outs:
                             for o in outs:
                                 if o != src_root:
                                     py_aliases[o] = (src_root, src_lbl)
+                        if not is_simple_alias:
+                            inline_buf.append(st)
                 elif isinstance(st, ast.AugAssign) and isinstance(st.value, ast.Call):
+                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
                     outs = [st.target.id] if isinstance(st.target, ast.Name) else []
-                    _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
+                    _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
                 elif isinstance(st, ast.Return) and isinstance(st.value, ast.Call):
-                    _record_py_call(st.value, ["return"], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
+                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                    _record_py_call(st.value, ["return"], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
                 elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
-                    _record_py_call(st.value, [], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
+                    if resolve_callee(st.value)[0]:
+                        _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                        _record_py_call(st.value, [], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
+                    else:
+                        # Skip bare `super().__init__()`
+                        call_src = ast.unparse(st.value) if hasattr(ast, "unparse") else ""
+                        if not call_src.startswith("super()"):
+                            inline_buf.append(st)
+            _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
 
         walk_stmts(fnode.body, inside_loop=False)
 
@@ -1387,7 +1507,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
         calls: list[dict[str, Any]] = []
         local_aliases: dict[str, str] = {}
         brace_depth = 0
-        loop_depths: list[int] = []
+        loop_depths: list[tuple[int, str]] = []
         guard_stack: list[tuple[str, str, bool, int]] = []  # (guard_lbl, guard_root, is_err, open_depth)
         pending_if_desc = ""
         if_cmt_pat = re.compile(r"^(?://|#|/\*|--)\s*@if\b[:\s-]*(.*)$", re.I)
@@ -1398,7 +1518,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
         current_cell: dict[str, Any] | None = None
         cell_counter = 0
 
-        def _record_brace_call(callee: str, raw_args: list[str], outs: list[str], in_loop_flag: bool, g_lbl: str, g_root: str, err_flag: bool) -> None:
+        def _record_brace_call(callee: str, raw_args: list[str], outs: list[str], in_loop_flag: bool, g_lbl: str, g_root: str, err_flag: bool, loop_hdr_s: str = "") -> None:
             # Unfold nested known calls inside arguments (e.g. `createTask(extractTaskPayload(body))`)
             resolved_raw: list[str] = []
             for r_arg in raw_args:
@@ -1406,14 +1526,14 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 if nested and re.match(rf"^\s*(?:await\s+)?{re.escape(nested[0][0])}\s*\(", r_arg):
                     in_callee, in_arg_str = nested[0]
                     tmp_v = f"_chain_{len(calls)}"
-                    _record_brace_call(in_callee, _split_args(in_arg_str), [tmp_v], in_loop_flag, g_lbl, g_root, err_flag)
+                    _record_brace_call(in_callee, _split_args(in_arg_str), [tmp_v], in_loop_flag, g_lbl, g_root, err_flag, loop_hdr_s=loop_hdr_s)
                     resolved_raw.append(tmp_v)
                 else:
                     resolved_raw.append(r_arg)
             args = _extract_brace_args(resolved_raw, funcs[callee].get("params", []), lang=lang)
             calls.append({
                 "callee": callee, "args": args, "outs": outs,
-                "inLoop": in_loop_flag, "guard": g_lbl, "guardRoot": g_root, "isError": err_flag,
+                "inLoop": in_loop_flag, "loopHeader": loop_hdr_s, "guard": g_lbl, "guardRoot": g_root, "isError": err_flag,
             })
 
         def _flush_inline_cell() -> None:
@@ -1554,6 +1674,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
 
             # Active outer guard & loop state BEFORE any `if`/`for` opened on this line
             in_loop = bool(loop_depths)
+            cur_loop_hdr = loop_depths[-1][1] if loop_depths else ""
             cur_guard, cur_guard_root, cur_is_err = (guard_stack[-1][:3] if guard_stack else ("", "", False))
 
             # Record calls on this line using the outer guard (so `if (checkFn(x))` does not self-guard `checkFn`)
@@ -1570,7 +1691,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                     outs = [x.strip() for x in lhs[1:-1].split(",") if x.strip()]
                 else:
                     outs = [lhs]
-                _record_brace_call(callee, raw_args, outs, in_loop, cur_guard, cur_guard_root, cur_is_err)
+                _record_brace_call(callee, raw_args, outs, in_loop, cur_guard, cur_guard_root, cur_is_err, loop_hdr_s=cur_loop_hdr)
                 available_vars.update(o.split(".")[-1].split("->")[-1] for o in outs)
 
             if not matched_call:
@@ -1581,7 +1702,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                         current_cell["had_call"] = True
                     callee = mb.group(1)
                     raw_args = _split_args(mb.group(2))
-                    _record_brace_call(callee, raw_args, [], in_loop, cur_guard, cur_guard_root, cur_is_err)
+                    _record_brace_call(callee, raw_args, [], in_loop, cur_guard, cur_guard_root, cur_is_err, loop_hdr_s=cur_loop_hdr)
 
             if not matched_call:
                 # Fallback: catch inline/nested calls to known functions with balanced parentheses
@@ -1589,7 +1710,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                     if current_cell is not None:
                         current_cell["had_call"] = True
                     raw_args = _split_args(arg_str)
-                    _record_brace_call(callee, raw_args, [], in_loop, cur_guard, cur_guard_root, cur_is_err)
+                    _record_brace_call(callee, raw_args, [], in_loop, cur_guard, cur_guard_root, cur_is_err, loop_hdr_s=cur_loop_hdr)
 
             # Update brace depth & push/pop loop and guard stacks
             opens = line.count("{")
@@ -1599,14 +1720,17 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             if line.startswith("}"):
                 brace_depth = max(0, brace_depth - 1)
                 closes -= 1
-                while loop_depths and brace_depth <= loop_depths[-1]:
+                while loop_depths and brace_depth <= loop_depths[-1][0]:
                     loop_depths.pop()
                 while guard_stack and brace_depth <= guard_stack[-1][3]:
                     last_popped_guard = guard_stack.pop()
 
             is_loop_hdr = bool(re.match(r"^(?:while|for|loop)\b", line)) and ("{" in line or "(" in line)
             if is_loop_hdr and opens > 0:
-                loop_depths.append(brace_depth)
+                lh_str = line[: line.rfind("{")].strip() if "{" in line else line.strip()
+                if len(lh_str) > 44:
+                    lh_str = lh_str[:42] + "…"
+                loop_depths.append((brace_depth, lh_str))
 
             is_if, cond = _extract_if_condition(line)
             m_else = re.match(r"^(?:}\s*)?else\s*\{", line)
@@ -1646,7 +1770,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 pending_if_desc = ""
 
             brace_depth = max(0, brace_depth + opens - closes)
-            while loop_depths and brace_depth <= loop_depths[-1]:
+            while loop_depths and brace_depth <= loop_depths[-1][0]:
                 loop_depths.pop()
             while guard_stack and brace_depth <= guard_stack[-1][3]:
                 guard_stack.pop()
@@ -2084,6 +2208,9 @@ def _build_graph_from_calls(
                 "guard": node_guard,
                 "isError": is_err,
                 "inLoop": c["inLoop"],
+                "loopHeader": c.get("loopHeader", ""),
+                "stepOrder": len(nodes) + 1,
+                "isInline": bool(fn_meta.get("isInline")),
             })
 
         for root, expr_label, dst_param in c["args"]:

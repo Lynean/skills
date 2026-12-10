@@ -1543,15 +1543,54 @@ def write_skeleton_dir(
     return out_root, written, total_bytes
 
 
+def check_annotation_coverage(
+    analysis: dict[str, Any],
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Audits every discovered function/method for BlockIDE @desc coverage
+    and flags long functions (>80 lines) without @cell markers.
+    """
+    funcs = analysis.get("functions", {})
+    total = 0
+    annotated = 0
+    missing_desc: list[str] = []
+    missing_cells: list[str] = []
+
+    for fn_id, meta in funcs.items():
+        if meta.get("isLibrary"):
+            continue
+        total += 1
+        loc = _rel_loc(meta, base_dir)
+        if (meta.get("desc") or "").strip():
+            annotated += 1
+        else:
+            missing_desc.append(f"{loc} {fn_id}() — missing @desc")
+        line_span = (meta.get("endLine", 1) - meta.get("startLine", 1)) + 1
+        if line_span > 80 and not _extract_code_cells(meta.get("code", ""), meta.get("startLine", 1)):
+            missing_cells.append(f"{loc} {fn_id}() ({line_span} lines) — consider adding @cell markers")
+
+    pct = (annotated / total * 100.0) if total else 100.0
+    return {
+        "ok": len(missing_desc) == 0,
+        "total": total,
+        "annotated": annotated,
+        "percent": round(pct, 1),
+        "missingDesc": missing_desc,
+        "missingCells": missing_cells,
+    }
+
+
 def _cli_main() -> None:
     import argparse
     import json as _json
+    import sys as _sys
 
     parser = argparse.ArgumentParser(description="Analyze a BlockIDE codebase and export its hierarchical .blockide/ YAML skeleton.")
     parser.add_argument("target", help="Folder or source file to analyze")
     parser.add_argument("--lang", default="", help="Language override (python, javascript, c, rust, go, ...)")
     parser.add_argument("--format", choices=["yaml", "json"], default="yaml", help="Output format")
     parser.add_argument("--write-skeleton", action="store_true", help="Write .blockide/index.yaml and .blockide/subsystems/*.yaml into target folder")
+    parser.add_argument("--check-coverage", action="store_true", help="Verify 100%% of functions have BlockIDE @desc annotations (exits 1 if incomplete)")
     args = parser.parse_args()
 
     target = Path(args.target).resolve()
@@ -1561,7 +1600,7 @@ def _cli_main() -> None:
         lang = args.lang or ext_map.get(target.suffix.lower(), "javascript")
         base_dir = target.parent
     else:
-        raw_files = sorted([p for p in target.rglob("*") if p.is_file() and p.suffix.lower() in ext_map and "node_modules" not in p.parts and ".git" not in p.parts])
+        raw_files = sorted([p for p in target.rglob("*") if p.is_file() and p.suffix.lower() in ext_map and "node_modules" not in p.parts and ".git" not in p.parts and not p.name.lower().startswith("test")])
         lang = args.lang
         if not lang and raw_files:
             counts: dict[str, int] = {}
@@ -1574,6 +1613,23 @@ def _cli_main() -> None:
         base_dir = target
 
     res = analyze_project(files, lang, extra_dir=base_dir)
+    if args.check_coverage:
+        cov = check_annotation_coverage(res, base_dir=base_dir)
+        status = "PASS" if cov["ok"] else "INCOMPLETE"
+        print(f"[{status}] BlockIDE Coverage: {cov['annotated']}/{cov['total']} functions annotated ({cov['percent']}%)")
+        if cov["missingDesc"]:
+            print("Missing @desc annotations:")
+            for item in cov["missingDesc"]:
+                print(f"  - {item}")
+        if cov["missingCells"]:
+            print("Advisory (long functions without @cell):")
+            for item in cov["missingCells"]:
+                print(f"  - {item}")
+        if not cov["ok"]:
+            _sys.exit(1)
+        if not args.write_skeleton:
+            return
+
     if args.format == "json":
         print(_json.dumps(res, indent=2))
         return

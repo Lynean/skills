@@ -49,10 +49,14 @@ This writes:
 - `<project_folder>/.blockide/index.yaml` — compact entry point, subsystem directory, and data schemas.
 - `<project_folder>/.blockide/subsystems/<name>.yaml` — per-subsystem blocks, `@cell` line ranges, dataflow wires, purple Enable gates, and Global State reads/writes.
 
-### Step 4 — Verify Run (Mandatory)
-1. **Diff Check (Comment-Only Guarantee):** Confirm via `git diff` that **only comment lines** (and `.blockide/` / optional `.blockide.json`) were added — zero executable code lines modified.
-2. **Test Verification:** Re-run the project's existing test suite (and `spec_runner.py` / **Run & Verify** in the IDE for any `@example` cases) and confirm **100% pass**.
-3. **Graph & Skeleton Verification:** Confirm `analyzer.py` parses cleanly and writes `.blockide/index.yaml` + `subsystems/*.yaml` with zero errors.
+### Step 4 — Verify Coverage & Run Tests (Mandatory)
+1. **100% Coverage Gate:** Run the deterministic coverage checker and loop until it exits `0` (**100% of functions annotated**):
+   ```bash
+   python ide/analyzer.py <project_folder> --check-coverage --write-skeleton
+   ```
+   Do **not** finish while `--check-coverage` reports any missing functions.
+2. **Diff Check (Comment-Only Guarantee):** Confirm via `git diff` that **only comment lines** (and `.blockide/` / optional `.blockide.json`) were added — zero executable code lines modified.
+3. **Test Verification:** Re-run the project's existing test suite (and `spec_runner.py` / **Run & Verify** in the IDE for any `@example` cases) and confirm **100% pass**.
 
 ---
 

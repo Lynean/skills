@@ -28,6 +28,47 @@ function renderBreadcrumbs(uiState) {
     }
     bc.appendChild(span);
   });
+  const ioBar = document.getElementById("scopeIoBar");
+  const inspectBtn = document.getElementById("btnInspectScope");
+  if (ioBar) {
+    ioBar.innerHTML = "";
+    const activeGid = uiState.navStack[uiState.navStack.length - 1];
+    const activeFn = activeGid && uiState.currentAnalysis && uiState.currentAnalysis.functions[activeGid];
+    if (activeFn) {
+      const params = activeFn.params || [];
+      const outs = activeFn.outs || [];
+      const ioDocs = activeFn.ioDocs || {};
+      const parts = [];
+      if (params.length) {
+        parts.push(`<span class="scope-tag">IN</span>`);
+        params.forEach((p) => {
+          const clean = String(p).split("=")[0].split(":")[0].trim();
+          const doc = ioDocs[clean];
+          const tip = doc ? `${doc.type}${doc.desc ? " - " + doc.desc : ""}` : p;
+          parts.push(`<span class="scope-pill in" title="${escHtml(tip)}">${escHtml(p)}</span>`);
+        });
+      }
+      if (outs.length) {
+        parts.push(`<span class="scope-tag" style="margin-left:4px;">OUT</span>`);
+        outs.forEach((o) => {
+          const doc = ioDocs[o];
+          const tip = doc ? `${doc.type}${doc.desc ? " - " + doc.desc : ""}` : o;
+          parts.push(`<span class="scope-pill out" title="${escHtml(tip)}">${escHtml(o)}</span>`);
+        });
+      }
+      ioBar.innerHTML = parts.join("");
+      if (inspectBtn) {
+        if (activeFn.filePath) {
+          inspectBtn.style.display = "inline-block";
+          inspectBtn.onclick = () => openFileInSideEditor(uiState, activeFn.filePath, activeFn.file, activeFn.metaStartLine || activeFn.startLine, activeFn.endLine);
+        } else {
+          inspectBtn.style.display = "none";
+        }
+      }
+    } else if (inspectBtn) {
+      inspectBtn.style.display = "none";
+    }
+  }
   const depth = uiState.navStack.length;
   return depth;
 }

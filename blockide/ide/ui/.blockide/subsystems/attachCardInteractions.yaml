@@ -7,18 +7,18 @@ blocks:
     group: "Layout | Reflow"
     desc: "Measures actual expanded/compact block dimensions, dynamically spaces columns and rows so expanding multiple blocks pushes neighbors apart cleanly, and positions the bottom Global State bus row."
   drawSignalWires:
-    loc: "renderer.js:L444-L868"
+    loc: "renderer.js:L444-L882"
     subsystem: subsystems/drawSignalWires.yaml
     group: "Renderer | Wires"
     triggers: [pop · click, chip · click]
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
     cells:
       - "1 [L481-L636]: Drawing non-overlapping dashed @group containers"
-      - "2 [L637-L666]: Routing Left Environment Input Rail"
-      - "3 [L668-L704]: Routing Forward and Bypass Signal Wires"
-      - "4 [L706-L744]: Routing Feedback and Right Output Rails"
-      - "5 [L746-L831]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
-      - "6 [L833-L868]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+      - "2 [L637-L680]: Routing Left Environment Input Rail"
+      - "3 [L682-L718]: Routing Forward and Bypass Signal Wires"
+      - "4 [L720-L758]: Routing Feedback and Right Output Rails"
+      - "5 [L760-L845]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
+      - "6 [L847-L882]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
   saveNodeOffsets:
     loc: "state.js:L115-L130"
     group: "State | Persistence"

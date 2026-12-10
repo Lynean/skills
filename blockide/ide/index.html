@@ -187,6 +187,17 @@
     .breadcrumbs { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
     .crumb { padding: 3px 8px; border-radius: 5px; cursor: pointer; color: var(--accent); background: var(--chrome-surface); }
     .crumb.current { background: var(--chrome-text); color: var(--chrome-bg); cursor: default; }
+    .scope-io {
+      display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+      font-family: ui-monospace, monospace; font-size: 10.5px; color: var(--chrome-muted);
+    }
+    .scope-tag { font-weight: 700; font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--chrome-muted); }
+    .scope-pill {
+      padding: 1px 6px; border-radius: 4px; background: var(--chip-bg);
+      border: 1px solid var(--chip-border); color: var(--chip-text); font-weight: 600;
+    }
+    .scope-pill.in { border-color: var(--accent); color: var(--accent); }
+    .scope-pill.out { border-color: var(--green); color: var(--green); }
     .subbar-btn {
       background: var(--chrome-surface); color: var(--chrome-text); border: 1px solid var(--chrome-border);
       padding: 4px 10px; border-radius: 6px; font-size: 11.5px; font-weight: 600;
@@ -572,8 +583,12 @@
     <div class="center-col" style="position:relative;">
       <div class="project-tabs" id="projectTabs"></div>
       <div class="subbar">
-        <div class="breadcrumbs" id="breadcrumbs"></div>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0;">
+          <div class="breadcrumbs" id="breadcrumbs"></div>
+          <div class="scope-io" id="scopeIoBar"></div>
+        </div>
         <div style="display:flex;gap:8px;align-items:center;">
+          <button class="subbar-btn" id="btnInspectScope" style="display:none;" title="Open current scope function in side editor">Inspect Scope</button>
           <button class="subbar-btn" id="btnCollapseAll">Collapse All Blocks</button>
         </div>
       </div>

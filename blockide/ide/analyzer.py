@@ -263,6 +263,45 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 for alias in node.names:
                     import_aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+            elif (
+                isinstance(node, ast.If)
+                and isinstance(node.test, ast.Compare)
+                and isinstance(node.test.left, ast.Name)
+                and node.test.left.id == "__name__"
+                and len(node.test.comparators) == 1
+                and isinstance(node.test.comparators[0], ast.Constant)
+                and node.test.comparators[0].value == "__main__"
+            ):
+                end_ln = getattr(node, "end_lineno", node.lineno)
+                code_str = "\n".join(lines[node.lineno - 1 : end_ln])
+                funcs["__main__"] = {
+                    "id": "__main__",
+                    "title": "Main (__main__)",
+                    "file": f["name"],
+                    "filePath": f.get("path", ""),
+                    "startLine": node.lineno,
+                    "endLine": end_ln,
+                    "params": [],
+                    "code": code_str,
+                    "editableSource": code_str,
+                    "desc": "Top-level script entry point (if __name__ == '__main__').",
+                    "examples": [],
+                    "notes": [],
+                    "group": None,
+                    "color": None,
+                    "entry": False,
+                    "outs": [],
+                    "reads": [],
+                    "writes": [],
+                    "readLabels": {},
+                    "writeLabels": {},
+                    "ioDocs": {},
+                    "triggers": ["script startup"],
+                    "metaStartLine": node.lineno,
+                    "isSynthetic": True,
+                }
+                ast_nodes["__main__"] = node
+                py_bodies["__main__"] = code_str
             elif isinstance(node, ast.Assign):
                 for t in node.targets:
                     if isinstance(t, ast.Name) and t.id.isupper() and len(t.id) > 2:
@@ -551,7 +590,8 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     _record_py_call(st.value, [], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
 
         walk_stmts(fnode.body, inside_loop=False)
-        if len(calls) >= 2 or (len(calls) == 1 and calls[0]["callee"].endswith(".forward")):
+        is_top_main = fname in ("__main__", "main") or funcs[fname].get("entry")
+        if len(calls) >= 2 or (len(calls) == 1 and (is_top_main or calls[0]["callee"].endswith(".forward"))):
             g = _build_graph_from_calls(
                 fname,
                 calls,
@@ -561,7 +601,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 all_src="\n".join(f["content"] for f in files),
                 py_globals=py_globals,
             )
-            if len(g["edges"]) >= 1 or funcs[fname].get("entry") or (len(calls) == 1 and calls[0]["callee"].endswith(".forward")):
+            if len(g["edges"]) >= 1 or is_top_main or (len(calls) == 1 and calls[0]["callee"].endswith(".forward")):
                 graphs[fname] = g
 
     for fn in funcs.values():
@@ -846,9 +886,10 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
                 calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
 
-        if len(calls) >= 2:
+        is_top_main = fname in ("main", "app_main") or funcs[fname].get("entry")
+        if len(calls) >= 2 or (len(calls) == 1 and is_top_main):
             g = _build_graph_from_calls(fname, calls, funcs, lang=lang, bodies=bodies, all_src=all_src, lang_pack=lang_pack)
-            if len(g["edges"]) >= 1 or funcs[fname].get("entry"):
+            if len(g["edges"]) >= 1 or is_top_main:
                 graphs[fname] = g
 
     for fn in funcs.values():
@@ -1225,9 +1266,17 @@ def _build_graph_from_calls(
                 })
                 seen_store_edges.add((sid, bnid, "read"))
 
+    pmeta = funcs[parent_fn]
     return {
         "id": parent_fn,
-        "title": funcs[parent_fn]["title"],
+        "title": pmeta["title"],
+        "params": pmeta.get("params", []),
+        "outs": pmeta.get("outs", []),
+        "desc": pmeta.get("desc", ""),
+        "file": pmeta.get("file", ""),
+        "filePath": pmeta.get("filePath", ""),
+        "startLine": pmeta.get("startLine", 1),
+        "endLine": pmeta.get("endLine", 1),
         "nodes": nodes,
         "stores": store_nodes,
         "edges": edges,
@@ -1237,6 +1286,13 @@ def _build_graph_from_calls(
 
 
 def _pick_entry(funcs: dict[str, dict[str, Any]], graphs: dict[str, dict[str, Any]]) -> str:
+    # If __main__ / main wraps the @entry function, start from main so the user sees the call-site inputs & outputs into @entry
+    entry_ids = {fn["id"] for fn in funcs.values() if fn.get("entry")}
+    for m_id in ("__main__", "main", "app_main"):
+        if m_id in graphs:
+            called = {n["fn"] for n in graphs[m_id].get("nodes", [])}
+            if not entry_ids or (called & entry_ids):
+                return m_id
     for fn in funcs.values():
         if fn.get("entry") and fn["id"] in graphs:
             return fn["id"]
@@ -1625,7 +1681,7 @@ def check_annotation_coverage(
     missing_cells: list[str] = []
 
     for fn_id, meta in funcs.items():
-        if meta.get("isLibrary"):
+        if meta.get("isLibrary") or meta.get("isSynthetic"):
             continue
         total += 1
         loc = _rel_loc(meta, base_dir)

@@ -9,7 +9,7 @@ blocks:
     triggers: [el · click]
     desc: "Renders the multi-file tab strip inside the right-side editor pane with dirty indicators (*) and close buttons."
   refreshActiveGraphFromDisk:
-    loc: "workspace.js:L83-L114"
+    loc: "workspace.js:L124-L155"
     subsystem: subsystems/refreshActiveGraphFromDisk.yaml
     group: "Workspace | Disk IO"
     triggers: [async await]

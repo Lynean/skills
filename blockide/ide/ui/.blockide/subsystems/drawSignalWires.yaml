@@ -1,5 +1,5 @@
 subsystem: drawSignalWires
-loc: "renderer.js:L444-L868"
+loc: "renderer.js:L444-L882"
 desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
 blocks:
   isDarkTheme:

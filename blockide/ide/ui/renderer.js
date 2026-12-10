@@ -601,7 +601,7 @@ function drawSignalWires(uiState, boxes) {
     });
   });
 
-  // @cell Drawing amber dashed LOOP containers around blocks inside for/while loops
+  // @cell Drawing amber dashed LOOP containers around blocks inside for/while loops (label placed at bottom-left so it never overlaps top-left @group headers)
   const loopBuckets = {};
   nodes.forEach((n) => {
     if (!n.inLoop || !boxes[n.id]) return;
@@ -610,20 +610,27 @@ function drawSignalWires(uiState, boxes) {
     loopBuckets[lKey].push({ id: n.id, box: boxes[n.id] });
   });
   Object.entries(loopBuckets).forEach(([lHeader, items]) => {
-    const lx1 = Math.min(...items.map((c) => c.box.x)) - 14;
-    const ly1 = Math.min(...items.map((c) => c.box.y)) - 22;
-    const lx2 = Math.max(...items.map((c) => c.box.x + c.box.w)) + 14;
-    const ly2 = Math.max(...items.map((c) => c.box.y + c.box.h)) + 14;
+    const lx1 = Math.min(...items.map((c) => c.box.x)) - 12;
+    const ly1 = Math.min(...items.map((c) => c.box.y)) - 10;
+    const lx2 = Math.max(...items.map((c) => c.box.x + c.box.w)) + 12;
+    const ly2 = Math.max(...items.map((c) => c.box.y + c.box.h)) + 26;
+    const lblText = `LOOP: ${lHeader}`;
+    const pillW = Math.max(96, lblText.length * 6.3 + 14);
+    const boxW = Math.max(40, lx2 - lx1, pillW + 16);
     svg.appendChild(makeSvgEl("rect", {
-      x: lx1, y: ly1, width: Math.max(40, lx2 - lx1), height: Math.max(40, ly2 - ly1), rx: 8,
+      x: lx1, y: ly1, width: boxW, height: Math.max(40, ly2 - ly1), rx: 8,
       class: "loop-box",
       fill: dark ? "rgba(217,119,6,0.08)" : "rgba(217,119,6,0.07)",
       stroke: "#d97706", "stroke-width": 1.6, "stroke-dasharray": "5 3",
     }));
+    svg.appendChild(makeSvgEl("rect", {
+      x: lx1 + 8, y: ly2 - 20, width: pillW, height: 16, rx: 4,
+      fill: dark ? "#1c1917" : "#fef3c7", stroke: "#d97706", "stroke-width": 1,
+    }));
     svg.appendChild(makeSvgEl("text", {
-      x: lx1 + 10, y: ly1 + 14, class: "loop-label",
-      fill: dark ? "#fbbf24" : "#b45309", "font-size": 10, "font-weight": 700,
-    }, `LOOP: ${lHeader}`));
+      x: lx1 + 14, y: ly2 - 9, class: "loop-label",
+      fill: dark ? "#fbbf24" : "#92400e", "font-size": 10, "font-weight": 700,
+    }, lblText));
   });
 
   const bundleEdges = (rawEdges) => {

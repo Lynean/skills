@@ -26,21 +26,48 @@ function computeTopologicalCols(nodes, forwardEdges) {
     if (!layoutCols[c]) layoutCols[c] = [];
     layoutCols[c].push(n);
   });
-  // Keep nodes sharing the same @group contiguous within each column to prevent overlapping group boxes
+  // Keep nodes sharing the same @group contiguous, and spread tall columns horizontally across the canvas
+  const MAX_PER_COL = 3;
+  const spreadCols = [];
   layoutCols.forEach((colNodes) => {
-    if (!colNodes || colNodes.length < 2) return;
-    const groupOrder = new Map();
-    colNodes.forEach((n, idx) => {
-      const key = n.group || `__ungrouped_${idx}`;
-      if (!groupOrder.has(key)) groupOrder.set(key, groupOrder.size);
+    if (!colNodes || !colNodes.length) return;
+    if (colNodes.length >= 2) {
+      const groupOrder = new Map();
+      colNodes.forEach((n, idx) => {
+        const key = n.group || `__ungrouped_${idx}`;
+        if (!groupOrder.has(key)) groupOrder.set(key, groupOrder.size);
+      });
+      colNodes.sort((a, b) => {
+        const ga = a.group ? groupOrder.get(a.group) : groupOrder.get(`__ungrouped_${colNodes.indexOf(a)}`);
+        const gb = b.group ? groupOrder.get(b.group) : groupOrder.get(`__ungrouped_${colNodes.indexOf(b)}`);
+        return ga - gb;
+      });
+    }
+    if (colNodes.length <= MAX_PER_COL) {
+      spreadCols.push(colNodes);
+      return;
+    }
+    // Bucket contiguous @group runs so we spread horizontally without tearing a @group apart unnecessarily
+    const chunks = [];
+    colNodes.forEach((n) => {
+      const last = chunks[chunks.length - 1];
+      if (last && n.group && last[0].group === n.group && last.length < MAX_PER_COL + 1) {
+        last.push(n);
+      } else {
+        chunks.push([n]);
+      }
     });
-    colNodes.sort((a, b) => {
-      const ga = a.group ? groupOrder.get(a.group) : groupOrder.get(`__ungrouped_${colNodes.indexOf(a)}`);
-      const gb = b.group ? groupOrder.get(b.group) : groupOrder.get(`__ungrouped_${colNodes.indexOf(b)}`);
-      return ga - gb;
+    let curBucket = [];
+    chunks.forEach((chunk) => {
+      if (curBucket.length > 0 && curBucket.length + chunk.length > MAX_PER_COL) {
+        spreadCols.push(curBucket);
+        curBucket = [];
+      }
+      curBucket.push(...chunk);
     });
+    if (curBucket.length) spreadCols.push(curBucket);
   });
-  return layoutCols;
+  return spreadCols;
 }
 
 // @desc Splits a "src -> dst" signal string into separate output-pin and input-pin names.

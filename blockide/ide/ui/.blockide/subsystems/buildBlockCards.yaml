@@ -1,0 +1,89 @@
+subsystem: buildBlockCards
+loc: "renderer.js:L135-L419"
+desc: "Builds all draggable, in-place expandable HTML block cards (subsystems, leaf blocks, library blocks, and Global State store cards) into #nodeLayer."
+blocks:
+  loadSavedOffsets:
+    loc: "state.js:L97-L106"
+    group: "State | Persistence"
+    desc: Loads saved dragged block offsets from localStorage for the active project and graph scope.
+  isDarkTheme:
+    loc: "state.js:L63-L66"
+    group: "State | Theme"
+    desc: Returns true when dark theme is currently active on document.body.
+  resolveBlockColor:
+    loc: "syntax.js:L46-L62"
+    group: "Syntax | Theme"
+    desc: "Resolves a block's @color preset or custom CSS hex color for the current light/dark theme."
+  renderBreadcrumbs:
+    loc: "workspace.js:L8-L33"
+    group: "Workspace | Navigation"
+    triggers: [span · click]
+    desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
+  renderGraphPipeline:
+    loc: "renderer.js:L862-L885"
+    subsystem: subsystems/renderGraphPipeline.yaml
+    group: "Renderer | Pipeline"
+    desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
+  reflowBlockPositions:
+    loc: "layout.js:L127-L239"
+    group: "Layout | Reflow"
+    desc: "Measures actual expanded/compact block dimensions, dynamically spaces columns and rows so expanding multiple blocks pushes neighbors apart cleanly, and positions the bottom Global State bus row."
+  drawSignalWires:
+    loc: "renderer.js:L428-L852"
+    subsystem: subsystems/drawSignalWires.yaml
+    group: "Renderer | Wires"
+    triggers: [pop · click, chip · click]
+    desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
+    cells:
+      - "1 [L465-L620]: Drawing non-overlapping dashed @group containers"
+      - "2 [L621-L650]: Routing Left Environment Input Rail"
+      - "3 [L652-L688]: Routing Forward and Bypass Signal Wires"
+      - "4 [L690-L728]: Routing Feedback and Right Output Rails"
+      - "5 [L730-L815]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
+      - "6 [L817-L852]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+  openFileInSideEditor:
+    loc: "side_editor.js:L123-L141"
+    subsystem: subsystems/openFileInSideEditor.yaml
+    group: "Side Editor | IO"
+    triggers: [async await]
+    desc: "Opens a file in the right-side editor (reusing its tab if already open) and scrolls straight to the target block's lines."
+  refreshActiveGraphFromDisk:
+    loc: "workspace.js:L83-L114"
+    subsystem: subsystems/refreshActiveGraphFromDisk.yaml
+    group: "Workspace | Disk IO"
+    triggers: [async await]
+    desc: Re-reads the active local folder/file or built-in project from disk after a block or side-editor save and re-renders the current scope.
+  attachCardInteractions:
+    loc: "renderer.js:L65-L124"
+    subsystem: subsystems/attachCardInteractions.yaml
+    group: "Renderer | Interactions"
+    triggers: [pointerdown / pointerenter]
+    desc: "Attaches pointer drag-to-move, click-to-expand in-place, and hover-focus handlers to a block card."
+  lookupSignalSchema:
+    loc: "syntax.js:L209-L271"
+    group: "Syntax | Schemas"
+    desc: "Looks up the data type, struct/dict fields, or live Web Snake runtime values for any clicked signal pin."
+wires:
+  - "isDarkTheme --(isDark → dark)--> resolveBlockColor"
+  - "reflowBlockPositions --(boxes → boxes)--> drawSignalWires"
+global_state:
+  uiState:
+    writes:
+      - "renderBreadcrumbs: write uiState"
+      - "renderGraphPipeline: write uiState"
+      - "reflowBlockPositions: write uiState"
+      - "drawSignalWires: write uiState"
+      - "openFileInSideEditor: write uiState"
+      - "refreshActiveGraphFromDisk: write uiState"
+      - "attachCardInteractions: write uiState"
+      - "lookupSignalSchema: write uiState"
+    reads:
+      - "loadSavedOffsets: read uiState"
+      - "renderBreadcrumbs: read uiState"
+      - "renderGraphPipeline: read uiState"
+      - "reflowBlockPositions: read uiState"
+      - "drawSignalWires: read uiState"
+      - "openFileInSideEditor: read uiState"
+      - "refreshActiveGraphFromDisk: read uiState"
+      - "attachCardInteractions: read uiState"
+      - "lookupSignalSchema: read uiState"

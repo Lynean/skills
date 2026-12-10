@@ -1,0 +1,49 @@
+subsystem: renderGraphPipeline
+loc: "renderer.js:L862-L885"
+desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
+blocks:
+  computeTopologicalCols:
+    loc: "layout.js:L10-L44"
+    group: "Layout | Topology"
+    desc: Assigns each node in a dataflow graph to its longest-path topological column (left-to-right).
+  buildBlockCards:
+    loc: "renderer.js:L135-L419"
+    subsystem: subsystems/buildBlockCards.yaml
+    group: "Renderer | Cards"
+    triggers: [zoomBtn · click, head · click]
+    desc: "Builds all draggable, in-place expandable HTML block cards (subsystems, leaf blocks, library blocks, and Global State store cards) into #nodeLayer."
+  reflowBlockPositions:
+    loc: "layout.js:L127-L239"
+    group: "Layout | Reflow"
+    desc: "Measures actual expanded/compact block dimensions, dynamically spaces columns and rows so expanding multiple blocks pushes neighbors apart cleanly, and positions the bottom Global State bus row."
+  drawSignalWires:
+    loc: "renderer.js:L428-L852"
+    subsystem: subsystems/drawSignalWires.yaml
+    group: "Renderer | Wires"
+    triggers: [pop · click, chip · click]
+    desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
+    cells:
+      - "1 [L465-L620]: Drawing non-overlapping dashed @group containers"
+      - "2 [L621-L650]: Routing Left Environment Input Rail"
+      - "3 [L652-L688]: Routing Forward and Bypass Signal Wires"
+      - "4 [L690-L728]: Routing Feedback and Right Output Rails"
+      - "5 [L730-L815]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
+      - "6 [L817-L852]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+  renderMinimap:
+    loc: "layout.js:L247-L281"
+    group: "Layout | Minimap"
+    desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
+wires:
+  - "computeTopologicalCols --(layoutCols → layoutCols)--> buildBlockCards"
+  - "reflowBlockPositions --(boxes → boxes)--> drawSignalWires"
+global_state:
+  uiState:
+    writes:
+      - "buildBlockCards: write uiState"
+      - "reflowBlockPositions: write uiState"
+      - "drawSignalWires: write uiState"
+    reads:
+      - "buildBlockCards: read uiState"
+      - "reflowBlockPositions: read uiState"
+      - "drawSignalWires: read uiState"
+      - "renderMinimap: read uiState"

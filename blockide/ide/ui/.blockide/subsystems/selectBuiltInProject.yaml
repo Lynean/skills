@@ -1,0 +1,29 @@
+subsystem: selectBuiltInProject
+loc: "workspace.js:L155-L175"
+desc: Selects one of the built-in example projects from the Choose Project overlay or top-bar dropdown.
+blocks:
+  renderWorkspaceTabs:
+    loc: "workspace.js:L40-L56"
+    group: "Workspace | Tabs"
+    triggers: [el · click]
+    desc: "Renders multi-project workspace tabs when opening a folder with .blockide.json, multiple subfolders, or multiple @entry pipelines."
+  renderBreadcrumbs:
+    loc: "workspace.js:L8-L33"
+    group: "Workspace | Navigation"
+    triggers: [span · click]
+    desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
+  renderGraphPipeline:
+    loc: "renderer.js:L862-L885"
+    subsystem: subsystems/renderGraphPipeline.yaml
+    group: "Renderer | Pipeline"
+    desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
+global_state:
+  uiState:
+    writes:
+      - "renderWorkspaceTabs: write uiState"
+      - "renderBreadcrumbs: write uiState"
+      - "renderGraphPipeline: write uiState"
+    reads:
+      - "renderWorkspaceTabs: read uiState"
+      - "renderBreadcrumbs: read uiState"
+      - "renderGraphPipeline: read uiState"

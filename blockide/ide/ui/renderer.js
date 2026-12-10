@@ -1,0 +1,885 @@
+// BlockIDE UI — Block Card Renderer, Hover Focus, Orthogonal SVG Wire Router & Graph Pipeline
+
+// @desc Highlights a hovered block along with its directly connected wires, pins, and neighbor blocks while dimming unrelated elements.
+// @in uiState: Object - Shared IDE state
+// @in nid: string|null - Hovered node ID or null to clear focus
+// @out activeHoverId: string|null - Currently highlighted node ID
+// @writes uiState: update hoveredNodeId
+// @reads uiState: read nodeElements
+// @group Renderer | Interactions
+// @color blue
+function setHoverFocus(uiState, nid) {
+  uiState.hoveredNodeId = nid;
+  const stage = document.getElementById("stage");
+  const svg = document.getElementById("wireSvg");
+  const wires = document.querySelectorAll("#wireSvg .svg-wire, #wireSvg circle");
+  const pins = document.querySelectorAll("#labelLayer .signal-group");
+  const cards = Object.values(uiState.nodeElements);
+
+  if (!nid) {
+    stage.classList.remove("has-hover");
+    cards.forEach((c) => c.classList.remove("hovered", "hover-neighbor"));
+    wires.forEach((w) => w.classList.remove("hover-wire"));
+    pins.forEach((p) => p.classList.remove("hover-pin"));
+    const activeHoverId = null;
+    return activeHoverId;
+  }
+
+  stage.classList.add("has-hover");
+  const neighbors = new Set();
+  const promotedWires = [];
+  wires.forEach((w) => {
+    const f = w.getAttribute("data-from");
+    const t = w.getAttribute("data-to");
+    const connected = f === nid || t === nid;
+    w.classList.toggle("hover-wire", connected);
+    if (connected) {
+      promotedWires.push(w);
+      if (f && f !== nid) neighbors.add(f);
+      if (t && t !== nid) neighbors.add(t);
+    }
+  });
+  // Bring highlighted wires & junction dots to the front of the SVG layer while hovered
+  if (svg) promotedWires.forEach((w) => svg.appendChild(w));
+  pins.forEach((p) => {
+    const f = p.dataset.from;
+    const t = p.dataset.to;
+    p.classList.toggle("hover-pin", f === nid || t === nid);
+  });
+  cards.forEach((c) => {
+    const id = c.dataset.nid;
+    c.classList.toggle("hovered", id === nid);
+    c.classList.toggle("hover-neighbor", neighbors.has(id));
+  });
+  const activeHoverId = nid;
+  return activeHoverId;
+}
+
+// @desc Attaches pointer drag-to-move, click-to-expand in-place, and hover-focus handlers to a block card.
+// @in uiState: Object - Shared IDE state
+// @in card: HTMLElement - Block card DOM element
+// @in nid: string - Node ID
+// @writes uiState: update nodePositions on drag
+// @group Renderer | Interactions
+// @trigger pointerdown / pointerenter
+function attachCardInteractions(uiState, card, nid) {
+  let dragging = false;
+  let moved = false;
+  let startMouseX = 0, startMouseY = 0;
+  let origX = 0, origY = 0, origDx = 0, origDy = 0;
+
+  const onDown = (e) => {
+    if (e.target.closest(".block-expanded-body") || e.target.closest("button")) return;
+    dragging = true;
+    moved = false;
+    startMouseX = e.clientX;
+    startMouseY = e.clientY;
+    origX = uiState.nodePositions[nid].x;
+    origY = uiState.nodePositions[nid].y;
+    origDx = uiState.nodePositions[nid].dx || 0;
+    origDy = uiState.nodePositions[nid].dy || 0;
+    card.classList.add("dragging");
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const onMove = (e) => {
+    if (!dragging) return;
+    const dx = (e.clientX - startMouseX) / uiState.zoomLevel;
+    const dy = (e.clientY - startMouseY) / uiState.zoomLevel;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
+    if (!moved) return;
+    const nx = Math.max(16, origX + dx);
+    const ny = Math.max(24, origY + dy);
+    uiState.nodePositions[nid].x = nx;
+    uiState.nodePositions[nid].y = ny;
+    uiState.nodePositions[nid].dx = origDx + (nx - origX);
+    uiState.nodePositions[nid].dy = origDy + (ny - origY);
+    card.style.left = `${nx}px`;
+    card.style.top = `${ny}px`;
+    const boxes = reflowBlockPositions(uiState);
+    drawSignalWires(uiState, boxes);
+  };
+
+  const onUp = () => {
+    if (!dragging) return;
+    dragging = false;
+    card.classList.remove("dragging");
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    if (!moved) {
+      const isOpen = card.classList.toggle("expanded");
+      const ch = card.querySelector(".exp-chevron");
+      if (ch) ch.textContent = isOpen ? "collapse" : (card.classList.contains("store") ? "inspect" : "expand");
+      const boxes = reflowBlockPositions(uiState);
+      drawSignalWires(uiState, boxes);
+    } else {
+      saveNodeOffsets(uiState);
+    }
+  };
+
+  card.addEventListener("pointerdown", onDown);
+  card.addEventListener("pointerenter", () => setHoverFocus(uiState, nid));
+  card.addEventListener("pointerleave", () => setHoverFocus(uiState, null));
+}
+
+// @desc Builds all draggable, in-place expandable HTML block cards (subsystems, leaf blocks, library blocks, and Global State store cards) into #nodeLayer.
+// @in uiState: Object - Shared IDE state
+// @in graph: Object - Active subsystem dataflow graph
+// @in layoutCols: Array<Array<Object>> - Topological column buckets
+// @out cardCount: number - Total rendered cards (blocks + stores)
+// @writes uiState: populate nodeElements and nodePositions
+// @reads uiState: read currentAnalysis, blockVerifyResults, langPacksByExt
+// @group Renderer | Cards
+// @color green
+function buildBlockCards(uiState, graph, layoutCols) {
+  const nodeLayer = document.getElementById("nodeLayer");
+  nodeLayer.innerHTML = "";
+  uiState.nodePositions = {};
+  uiState.nodeElements = {};
+  uiState.openSignalKey = null;
+
+  const funcs = uiState.currentAnalysis.functions;
+  const savedOffsets = loadSavedOffsets(uiState, graph.id);
+  const dark = isDarkTheme();
+
+  layoutCols.forEach((colNodes, cIdx) => {
+    (colNodes || []).forEach((n) => {
+      const s = savedOffsets[n.id] || {};
+      uiState.nodePositions[n.id] = { x: 0, y: 0, col: cIdx, dx: s.dx || 0, dy: s.dy || 0 };
+    });
+  });
+
+  graph.nodes.forEach((n) => {
+    const fn = funcs[n.fn] || {};
+    const isSub = Boolean(fn.isSubsystem);
+    const isLib = Boolean(fn.isLibrary);
+    const card = document.createElement("div");
+    card.className = `block-card ${isSub ? "subsystem" : isLib ? "library" : "leaf"}`;
+    card.dataset.nid = n.id;
+    card.dataset.fn = n.fn;
+
+    const cases = fn.cases || [];
+    const casesHtml = cases.length
+      ? `<table class="cases-table">
+           <thead><tr><th>Call / Input</th><th>Return / Output</th></tr></thead>
+           <tbody>${cases.map((c) => `<tr><td>${escHtml(c.call)}</td><td>${escHtml(c.ret)}</td></tr>`).join("")}</tbody>
+         </table>`
+      : "";
+    const notes = fn.notes || [];
+    const notesHtml = notes.length
+      ? `<div class="exp-notes">${notes.map((nt) => `<div class="exp-note">Note: ${escHtml(nt)}</div>`).join("")}</div>`
+      : "";
+    const rawCode = fn.code || "";
+    const codeCells = typeof splitCodeIntoCells === "function" ? splitCodeIntoCells(rawCode, fn.startLine || 1) : [];
+    let codeBlockHtml = "";
+    if (codeCells.length > 0) {
+      codeBlockHtml = `<div class="exp-code-container code-cells-wrap">${codeCells.map((cell) => {
+        const cellCodeHtml = cell.lines
+          .map((item) => `<span class="ln">${item.ln}</span>${highlightCodeLine(item.text, fn.file || "", uiState.langPacksByExt)}`)
+          .join("\n");
+        const badgeLabel = cell.isPreamble ? "HEADER" : `CELL ${cell.index}`;
+        const rangeLabel = cell.startLine === cell.endLine ? `L${cell.startLine}` : `L${cell.startLine}-L${cell.endLine}`;
+        return `
+          <div class="code-cell ${cell.isPreamble ? "preamble" : ""}">
+            <div class="code-cell-head">
+              <div class="code-cell-head-left">
+                <span class="code-cell-badge">${badgeLabel}</span>
+                <span class="code-cell-desc">${escHtml(cell.desc)}</span>
+              </div>
+              <div class="code-cell-meta">
+                <span>${rangeLabel}</span>
+                <span class="cell-toggle">collapse</span>
+              </div>
+            </div>
+            <div class="code-cell-body">
+              <pre class="exp-code">${cellCodeHtml}</pre>
+            </div>
+          </div>`;
+      }).join("")}</div>`;
+    } else {
+      const codeLines = rawCode.split(/\r?\n/);
+      const codeHtml = codeLines
+        .map((l, i) => `<span class="ln">${(fn.startLine || 1) + i}</span>${highlightCodeLine(l, fn.file || "", uiState.langPacksByExt)}`)
+        .join("\n");
+      codeBlockHtml = `<div class="exp-code-container"><pre class="exp-code">${codeHtml}</pre></div>`;
+    }
+
+    const vInfo = uiState.blockVerifyResults[n.fn];
+    const vBadge = vInfo
+      ? (vInfo.status === "pass"
+          ? `<span class="verify-dot" title="Verified ${vInfo.passed}/${vInfo.total} @example cases"></span>`
+          : `<span class="verify-fail" title="Failed @example sandbox test">FAIL ${vInfo.passed}/${vInfo.total}</span>`)
+      : "";
+    const guardHtml = n.guard ? `<div><span class="guard-chip ${n.isError ? "err" : ""}">${escHtml(n.guard)}</span></div>` : "";
+    const trigHtml = (n.triggers && n.triggers.length)
+      ? `<div>${n.triggers.map((t) => `<span class="trigger-chip">TRIGGER: ${escHtml(t)}</span>`).join(" ")}</div>`
+      : "";
+
+    card.innerHTML = `
+      <div class="block-top-strip">
+        <span>${vBadge}${isSub ? "SUBSYSTEM" : isLib ? "LIB: " + escHtml(fn.libPkg || "library") : escHtml(fn.file || "block")}</span>
+        <span class="exp-chevron">expand</span>
+      </div>
+      <div class="block-summary">
+        <div class="block-title">${escHtml(n.title)}</div>
+        ${trigHtml}
+        ${guardHtml}
+      </div>
+      <div class="block-expanded-body">
+        <div class="exp-desc">${escHtml(fn.desc || "Auto-detected function block.")}</div>
+        <div class="exp-actions">
+          ${isSub ? `<button class="exp-btn zoom" data-action="zoom">Zoom Into Subsystem</button>` : ""}
+          ${!isLib && fn.filePath ? `<button class="exp-btn" data-action="edit">Edit Code &amp; Comments</button>` : ""}
+          <button class="exp-btn primary" data-action="save" style="display:none;background:var(--green);color:#fff !important;border-color:var(--green);">Save to Disk</button>
+          <button class="exp-btn accent" data-action="popout-editor" style="display:none;">Expand to Side Editor</button>
+          <button class="exp-btn" data-action="cancel-edit" style="display:none;">Cancel</button>
+          <button class="exp-btn" data-action="collapse">Collapse</button>
+        </div>
+        ${casesHtml}
+        ${notesHtml}
+        ${codeBlockHtml}
+        <textarea class="exp-editor" spellcheck="false"></textarea>
+      </div>
+    `;
+
+    const customCol = resolveBlockColor(n.color || fn.color, dark);
+    if (customCol) {
+      card.style.borderColor = customCol.border;
+      card.style.background = customCol.bg;
+      const strip = card.querySelector(".block-top-strip");
+      strip.style.background = customCol.strip;
+      strip.style.color = customCol.text;
+    }
+
+    const zoomBtn = card.querySelector('[data-action="zoom"]');
+    if (zoomBtn) {
+      zoomBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        uiState.navStack.push(n.fn);
+        renderBreadcrumbs(uiState);
+        renderGraphPipeline(uiState, n.fn);
+      });
+    }
+    if (isSub) {
+      card.querySelector(".block-summary").addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        uiState.navStack.push(n.fn);
+        renderBreadcrumbs(uiState);
+        renderGraphPipeline(uiState, n.fn);
+      });
+    }
+    card.querySelector('[data-action="collapse"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      card.classList.remove("expanded");
+      card.querySelector(".exp-chevron").textContent = "expand";
+      const boxes = reflowBlockPositions(uiState);
+      drawSignalWires(uiState, boxes);
+    });
+
+    card.querySelectorAll(".code-cell-head").forEach((head) => {
+      head.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const cellEl = head.closest(".code-cell");
+        if (!cellEl) return;
+        const collapsed = cellEl.classList.toggle("collapsed");
+        const tog = head.querySelector(".cell-toggle");
+        if (tog) tog.textContent = collapsed ? "expand" : "collapse";
+        const boxes = reflowBlockPositions(uiState);
+        drawSignalWires(uiState, boxes);
+      });
+    });
+
+    const editBtn = card.querySelector('[data-action="edit"]');
+    const saveBtn = card.querySelector('[data-action="save"]');
+    const popoutBtn = card.querySelector('[data-action="popout-editor"]');
+    const cancelBtn = card.querySelector('[data-action="cancel-edit"]');
+    const codePre = card.querySelector(".exp-code-container");
+    const editorTa = card.querySelector(".exp-editor");
+    if (editBtn && editorTa) {
+      editBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        editorTa.value = fn.editableSource || fn.code || "";
+        codePre.style.display = "none";
+        editorTa.classList.add("active");
+        editBtn.style.display = "none";
+        saveBtn.style.display = "inline-block";
+        if (popoutBtn) popoutBtn.style.display = "inline-block";
+        cancelBtn.style.display = "inline-block";
+        const boxes = reflowBlockPositions(uiState);
+        drawSignalWires(uiState, boxes);
+        editorTa.focus();
+        if (document.getElementById("codePane").classList.contains("visible") && fn.filePath) {
+          openFileInSideEditor(uiState, fn.filePath, fn.file, fn.metaStartLine || fn.startLine, fn.endLine);
+        }
+      });
+      if (popoutBtn) {
+        popoutBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (fn.filePath) openFileInSideEditor(uiState, fn.filePath, fn.file, fn.metaStartLine || fn.startLine, fn.endLine);
+        });
+      }
+      cancelBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        editorTa.classList.remove("active");
+        codePre.style.display = "block";
+        editBtn.style.display = "inline-block";
+        saveBtn.style.display = "none";
+        if (popoutBtn) popoutBtn.style.display = "none";
+        cancelBtn.style.display = "none";
+        const boxes = reflowBlockPositions(uiState);
+        drawSignalWires(uiState, boxes);
+      });
+      saveBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        saveBtn.textContent = "Saving...";
+        const res = await fetch("/api/save-block", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filePath: fn.filePath,
+            startLine: fn.metaStartLine || fn.startLine,
+            endLine: fn.endLine,
+            newContent: editorTa.value,
+          }),
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          alert("Save failed: " + data.error);
+          saveBtn.textContent = "Save to Disk";
+          return;
+        }
+        await refreshActiveGraphFromDisk(uiState, `Saved changes to ${fn.file} and refreshed diagram.`);
+      });
+    }
+
+    attachCardInteractions(uiState, card, n.id);
+    nodeLayer.appendChild(card);
+    uiState.nodeElements[n.id] = card;
+  });
+
+  // Global State / Data Store cards on the bottom State Bus
+  (graph.stores || []).forEach((st) => {
+    const sv = savedOffsets[st.id] || {};
+    uiState.nodePositions[st.id] = { x: 0, y: 0, col: -1, dx: sv.dx || 0, dy: sv.dy || 0, isStore: true };
+    const card = document.createElement("div");
+    card.className = "block-card store";
+    card.dataset.nid = st.id;
+    card.dataset.storeVar = st.var;
+
+    const buildStoreBody = () => {
+      const liveSnake = typeof window !== "undefined" ? window.__liveSnakeState : null;
+      const schema = lookupSignalSchema(uiState, st.var, liveSnake);
+      const typeLabel = st.typeHint || schema.type;
+      return `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <span class="sig-pop-type">${escHtml(typeLabel)}</span>
+          <button class="exp-btn" data-action="collapse">Collapse</button>
+        </div>
+        <table class="sig-field-table">
+          <tbody>${schema.fields.map((f) => f.name
+            ? `<tr><td>${escHtml(f.name)}</td><td>${escHtml(f.value)}</td></tr>`
+            : `<tr><td colspan="2" style="font-weight:400;">${escHtml(f.value)}</td></tr>`
+          ).join("")}</tbody>
+        </table>`;
+    };
+
+    card.innerHTML = `
+      <div class="block-top-strip">
+        <span>GLOBAL STATE</span>
+        <span class="exp-chevron">inspect</span>
+      </div>
+      <div class="block-summary"><div class="block-title">${escHtml(st.var)}</div></div>
+      <div class="block-expanded-body">${buildStoreBody()}</div>
+    `;
+    const wireStoreCollapse = () => {
+      const btn = card.querySelector('[data-action="collapse"]');
+      if (btn) {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          card.classList.remove("expanded");
+          card.querySelector(".exp-chevron").textContent = "inspect";
+          const boxes = reflowBlockPositions(uiState);
+          drawSignalWires(uiState, boxes);
+        });
+      }
+    };
+    card._refreshStoreBody = () => {
+      card.querySelector(".block-expanded-body").innerHTML = buildStoreBody();
+      wireStoreCollapse();
+    };
+    wireStoreCollapse();
+    attachCardInteractions(uiState, card, st.id);
+    nodeLayer.appendChild(card);
+    uiState.nodeElements[st.id] = card;
+  });
+
+  const cardCount = graph.nodes.length + (graph.stores || []).length;
+  return cardCount;
+}
+
+// @desc Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins.
+// @in uiState: Object - Shared IDE state
+// @in boxes: Object - Measured block bounding boxes from reflowBlockPositions
+// @out wireCount: number - Number of SVG wire paths rendered
+// @reads uiState: read currentGraph, lastTracedFns, openSignalKey
+// @group Renderer | Wires
+// @color green
+function drawSignalWires(uiState, boxes) {
+  const graph = uiState.currentGraph;
+  if (!graph) return 0;
+  const svg = document.getElementById("wireSvg");
+  const labelLayer = document.getElementById("labelLayer");
+  svg.innerHTML = "";
+  labelLayer.innerHTML = "";
+
+  const nodes = graph.nodes;
+  let maxX = 900, maxY = 520;
+  Object.values(boxes).forEach((b) => {
+    maxX = Math.max(maxX, b.x + b.w + 190);
+    maxY = Math.max(maxY, b.y + b.h + 140);
+  });
+  const stage = document.getElementById("stage");
+  stage.style.width = `${maxX}px`;
+  stage.style.height = `${maxY}px`;
+  svg.setAttribute("width", maxX);
+  svg.setAttribute("height", maxY);
+
+  const dark = isDarkTheme();
+  const defs = makeSvgEl("defs");
+  const addMarker = (id, color) => {
+    const mk = makeSvgEl("marker", { id, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" });
+    mk.appendChild(makeSvgEl("path", { d: "M 0 1.2 L 10 5 L 0 8.8 z", fill: color }));
+    defs.appendChild(mk);
+  };
+  addMarker("arrow-wire", dark ? "#ffffff" : "#334155");
+  addMarker("arrow-env", dark ? "#38bdf8" : "#0284c7");
+  addMarker("arrow-fb", "#d97706");
+  addMarker("arrow-out", dark ? "#34d399" : "#059669");
+  addMarker("arrow-store-w", "#d97706");
+  addMarker("arrow-store-r", dark ? "#38bdf8" : "#0284c7");
+  addMarker("arrow-enable", dark ? "#c084fc" : "#9333ea");
+  addMarker("arrow-traced", "#10b981");
+  svg.appendChild(defs);
+
+  // @cell Drawing non-overlapping dashed @group containers
+  const groupBuckets = {};
+  nodes.forEach((n) => {
+    if (!n.group || !boxes[n.id]) return;
+    if (!groupBuckets[n.group]) groupBuckets[n.group] = [];
+    groupBuckets[n.group].push({ id: n.id, box: boxes[n.id] });
+  });
+  const rectOverlaps = (a, b) => !(a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2);
+  const placedGroupRects = [];
+  Object.entries(groupBuckets).forEach(([gLabel, items]) => {
+    const otherBoxes = nodes.filter((n) => n.group !== gLabel && boxes[n.id]).map((n) => {
+      const b = boxes[n.id];
+      return { x1: b.x - 16, y1: b.y - 24, x2: b.x + b.w + 16, y2: b.y + b.h + 16 };
+    });
+    // Partition into contiguous clusters so a group box never swallows or crosses unrelated nodes/groups
+    const clusters = [];
+    items.forEach((it) => {
+      let merged = false;
+      for (const cl of clusters) {
+        const candList = [...cl, it];
+        const candRect = {
+          x1: Math.min(...candList.map((c) => c.box.x)) - 20,
+          y1: Math.min(...candList.map((c) => c.box.y)) - 28,
+          x2: Math.max(...candList.map((c) => c.box.x + c.box.w)) + 20,
+          y2: Math.max(...candList.map((c) => c.box.y + c.box.h)) + 18,
+        };
+        if (!otherBoxes.some((ob) => rectOverlaps(candRect, ob)) && !placedGroupRects.some((pg) => rectOverlaps(candRect, pg))) {
+          cl.push(it);
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) clusters.push([it]);
+    });
+
+    clusters.forEach((cl) => {
+      let gx1 = Math.min(...cl.map((c) => c.box.x)) - 20;
+      let gy1 = Math.min(...cl.map((c) => c.box.y)) - 28;
+      let gx2 = Math.max(...cl.map((c) => c.box.x + c.box.w)) + 20;
+      let gy2 = Math.max(...cl.map((c) => c.box.y + c.box.h)) + 18;
+      for (const pg of placedGroupRects) {
+        if (rectOverlaps({ x1: gx1, y1: gy1, x2: gx2, y2: gy2 }, pg)) {
+          if (gy1 < pg.y2 && gy2 > pg.y2) gy1 = Math.min(Math.min(...cl.map((c) => c.box.y)) - 8, pg.y2 + 6);
+          if (gy2 > pg.y1 && gy1 < pg.y1) gy2 = Math.max(Math.max(...cl.map((c) => c.box.y + c.box.h)) + 6, pg.y1 - 6);
+          if (gx1 < pg.x2 && gx2 > pg.x2) gx1 = Math.min(Math.min(...cl.map((c) => c.box.x)) - 8, pg.x2 + 6);
+          if (gx2 > pg.x1 && gx1 < pg.x1) gx2 = Math.max(Math.max(...cl.map((c) => c.box.x + c.box.w)) + 6, pg.x1 - 6);
+        }
+      }
+      placedGroupRects.push({ x1: gx1, y1: gy1, x2: gx2, y2: gy2 });
+      svg.appendChild(makeSvgEl("rect", {
+        x: gx1, y: gy1, width: Math.max(40, gx2 - gx1), height: Math.max(40, gy2 - gy1), rx: 8,
+        fill: dark ? "rgba(30,41,59,0.28)" : "rgba(255,255,255,0.42)",
+        stroke: dark ? "#f87171" : "#dc2626", "stroke-width": 1.4, "stroke-dasharray": "6 4",
+      }));
+      svg.appendChild(makeSvgEl("text", { x: gx1 + 12, y: gy1 + 16, fill: dark ? "#fca5a5" : "#b91c1c", "font-size": 10.5, "font-weight": 700 }, gLabel));
+    });
+  });
+
+  const bundleEdges = (rawEdges) => {
+    const map = new Map();
+    rawEdges.forEach((e) => {
+      const key = `${e.from}=>${e.to}|${e.feedback ? 1 : 0}`;
+      if (!map.has(key)) map.set(key, { ...e, signals: [e.label] });
+      else if (!map.get(key).signals.includes(e.label)) map.get(key).signals.push(e.label);
+    });
+    return Array.from(map.values());
+  };
+  const regularEdges = graph.edges.filter((e) => !e.storeRole && !e.enableEdge);
+  const storeEdges = graph.edges.filter((e) => e.storeRole);
+  const enableEdges = graph.edges.filter((e) => e.enableEdge);
+  const bundled = bundleEdges(regularEdges);
+  const forwardEdges = bundled.filter((e) => !e.feedback);
+  const feedbackEdges = bundled.filter((e) => e.feedback);
+
+  const envByTarget = new Map();
+  (graph.envInputs || []).forEach((ev) => {
+    if (!envByTarget.has(ev.to)) envByTarget.set(ev.to, []);
+    if (!envByTarget.get(ev.to).includes(ev.label)) envByTarget.get(ev.to).push(ev.label);
+  });
+  const bundledEnv = Array.from(envByTarget.entries()).map(([to, signals]) => ({ to, signals }));
+
+  const inCounts = {}, outCounts = {}, inUsed = {}, outUsed = {};
+  nodes.forEach((n) => { inCounts[n.id] = 0; outCounts[n.id] = 0; inUsed[n.id] = 0; outUsed[n.id] = 0; });
+  bundledEnv.forEach((e) => { inCounts[e.to] = (inCounts[e.to] || 0) + 1; });
+  forwardEdges.forEach((e) => { outCounts[e.from]++; inCounts[e.to]++; });
+  (graph.finalOutputs || []).forEach((o) => { outCounts[o.from]++; });
+
+  const nextPortY = (nid, side) => {
+    const b = boxes[nid];
+    const total = side === "in" ? inCounts[nid] : outCounts[nid];
+    const idx = side === "in" ? inUsed[nid]++ : outUsed[nid]++;
+    const pad = 22;
+    if (total <= 1) return b.y + Math.min(b.h / 2, 54);
+    const span = Math.min(b.h - pad * 2, 90);
+    return b.y + pad + (span * idx) / (total - 1);
+  };
+
+  const placedPins = [];
+  const blockBounds = Object.values(boxes).map((b) => ({ x1: b.x - 3, y1: b.y - 3, x2: b.x + b.w + 3, y2: b.y + b.h + 3 }));
+
+  const placePinGroup = (x, y, items, cls, alignCls, wireKey, fromId = "", toId = "", clickable = true) => {
+    const estW = items.reduce((acc, it) => acc + Math.max(30, it.text.length * 6.8 + 16), 0) + Math.max(0, items.length - 1) * 4;
+    const safeY = findFreePinY(x, y, estW, alignCls, placedPins, blockBounds);
+    const wrap = document.createElement("div");
+    wrap.className = `signal-group ${alignCls}`;
+    if (fromId) wrap.dataset.from = fromId;
+    if (toId) wrap.dataset.to = toId;
+    wrap.style.left = `${x}px`;
+    wrap.style.top = `${safeY}px`;
+    items.forEach(({ text, lookup }, sIdx) => {
+      const sigKey = `${wireKey}:${sIdx}:${text}`;
+      const chip = document.createElement("div");
+      chip.className = `signal-chip ${cls} ${clickable && uiState.openSignalKey === sigKey ? "open" : ""}`;
+      chip.textContent = text;
+      if (clickable) chip.title = "Click to inspect type / fields";
+
+      if (clickable && uiState.openSignalKey === sigKey) {
+        wrap.classList.add("has-open");
+        const liveSnake = typeof window !== "undefined" ? window.__liveSnakeState : null;
+        const schema = lookupSignalSchema(uiState, lookup, liveSnake);
+        const pop = document.createElement("div");
+        pop.className = "signal-popover";
+        pop.innerHTML = `
+          <div class="sig-pop-head">
+            <strong style="font-size:12px;">${escHtml(text)}</strong>
+            <span class="sig-pop-type">${escHtml(schema.type)}</span>
+          </div>
+          <table class="sig-field-table">
+            <tbody>${schema.fields.map((f) => f.name
+              ? `<tr><td>${escHtml(f.name)}</td><td>${escHtml(f.value)}</td></tr>`
+              : `<tr><td colspan="2" style="font-weight:400;">${escHtml(f.value)}</td></tr>`
+            ).join("")}</tbody>
+          </table>`;
+        pop.addEventListener("click", (e) => e.stopPropagation());
+        chip.appendChild(pop);
+      }
+
+      if (clickable) {
+        chip.addEventListener("click", (e) => {
+          e.stopPropagation();
+          uiState.openSignalKey = uiState.openSignalKey === sigKey ? null : sigKey;
+          drawSignalWires(uiState, boxes);
+        });
+      }
+      wrap.appendChild(chip);
+    });
+    labelLayer.appendChild(wrap);
+  };
+
+  const colRight = {};
+  nodes.forEach((n) => {
+    const b = boxes[n.id];
+    colRight[b.col] = Math.max(colRight[b.col] || 0, b.x + b.w);
+  });
+
+  let wireCount = 0;
+  // @cell Routing Left Environment Input Rail
+  const ENV_RAIL_X = 24;
+  let envSkipLane = 0;
+  bundledEnv.forEach((env, idx) => {
+    const b = boxes[env.to];
+    if (!b) return;
+    const py = nextPortY(env.to, "in");
+    const pairs = env.signals.map(splitPinPair);
+    const hasDistinct = pairs.some((p) => p.outName !== p.inName);
+    let d = "", startY = py;
+    if (b.col === 0) {
+      d = `M ${ENV_RAIL_X} ${py} L ${b.x - 2} ${py}`;
+    } else {
+      const earlierBoxes = nodes.map((n) => boxes[n.id]).filter((bx) => bx.col < b.col);
+      const clearY = Math.max(py, ...earlierBoxes.map((bx) => bx.y + bx.h)) + 26 + envSkipLane * 22;
+      envSkipLane++;
+      startY = clearY;
+      const turnX = Math.max((colRight[b.col - 1] || b.x - 60) + 22, b.x - 44);
+      d = `M ${ENV_RAIL_X} ${clearY} L ${turnX} ${clearY} L ${turnX} ${py} L ${b.x - 2} ${py}`;
+    }
+    svg.appendChild(makeSvgEl("path", { d, class: "svg-wire env", "data-to": env.to, "marker-end": "url(#arrow-env)" }));
+    wireCount++;
+    if (hasDistinct) {
+      placePinGroup(ENV_RAIL_X + 6, startY - 2, pairs.map((p) => ({ text: p.outName, lookup: p.full })), "env", "pin-out", `env_src_${idx}`, "", env.to);
+      placePinGroup(b.x - 10, py - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "env pin-in-style", "pin-in", `env_dst_${idx}`, "", env.to);
+    } else {
+      placePinGroup(ENV_RAIL_X + 6, startY - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "env", "pin-out", `env_src_${idx}`, "", env.to);
+      if (b.col > 0) placePinGroup(b.x - 10, py - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "env pin-in-style", "pin-in", `env_dst_${idx}`, "", env.to);
+    }
+  });
+
+  // @cell Routing Forward and Bypass Signal Wires
+  let bypassLane = 0;
+  const gutterCount = {};
+  forwardEdges.forEach((e, idx) => {
+    const a = boxes[e.from], b = boxes[e.to];
+    if (!a || !b) return;
+    const sy = nextPortY(e.from, "out");
+    const ty = nextPortY(e.to, "in");
+    const sx = a.x + a.w, tx = b.x - 2;
+    const srcFn = (nodes.find((n) => n.id === e.from) || {}).fn || "";
+    const isTraced = uiState.lastTracedFns.includes(srcFn);
+    const gutterLeft = Math.max(sx, colRight[a.col] || sx) + 28;
+    let d = "";
+    if (b.col - a.col > 1 && tx > gutterLeft + 40) {
+      const laneY = Math.max(18, Math.min(a.y, b.y) - 38 - bypassLane * 24);
+      bypassLane++;
+      const stubOut = gutterLeft + (idx % 3) * 14;
+      const stubIn = tx - 28 - (idx % 3) * 10;
+      d = `M ${sx} ${sy} L ${stubOut} ${sy} L ${stubOut} ${laneY} L ${stubIn} ${laneY} L ${stubIn} ${ty} L ${tx} ${ty}`;
+    } else if (tx >= gutterLeft + 20) {
+      const gIdx = gutterCount[a.col] || 0;
+      gutterCount[a.col] = gIdx + 1;
+      const midX = gutterLeft + Math.max(24, (tx - 28) - gutterLeft) * Math.min(0.85, 0.28 + (gIdx % 4) * 0.22);
+      d = `M ${sx} ${sy} L ${midX} ${sy} L ${midX} ${ty} L ${tx} ${ty}`;
+    } else {
+      const midY = (a.y + a.h + b.y) / 2;
+      d = `M ${sx} ${sy} L ${sx + 24} ${sy} L ${sx + 24} ${midY} L ${tx - 24} ${midY} L ${tx - 24} ${ty} L ${tx} ${ty}`;
+    }
+    svg.appendChild(makeSvgEl("path", {
+      d, class: `svg-wire ${isTraced ? "traced" : ""}`, "data-from": e.from, "data-to": e.to,
+      "marker-end": isTraced ? "url(#arrow-traced)" : "url(#arrow-wire)",
+    }));
+    wireCount++;
+    const pairs = e.signals.map(splitPinPair);
+    placePinGroup(sx + 8, sy - 2, pairs.map((p) => ({ text: p.outName, lookup: p.full })), "pin-out-style", "pin-out", `fwd_out_${idx}`, e.from, e.to);
+    placePinGroup(tx - 10, ty - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "pin-in-style", "pin-in", `fwd_in_${idx}`, e.from, e.to);
+  });
+
+  // @cell Routing Feedback and Right Output Rails
+  const bottomBase = Math.max(260, ...nodes.map((n) => boxes[n.id].y + boxes[n.id].h)) + 44;
+  feedbackEdges.forEach((e, idx) => {
+    const a = boxes[e.from], b = boxes[e.to];
+    if (!a || !b) return;
+    const railY = bottomBase + idx * 40;
+    const sx = a.x + a.w * 0.72, sy = a.y + a.h;
+    const tx = b.x + b.w * 0.28, ty = b.y + b.h + 2;
+    const d = `M ${sx} ${sy} L ${sx} ${railY} L ${tx} ${railY} L ${tx} ${ty}`;
+    svg.appendChild(makeSvgEl("path", { d, class: "svg-wire feedback", "data-from": e.from, "data-to": e.to, "marker-end": "url(#arrow-fb)" }));
+    wireCount++;
+    const pairs = e.signals.map(splitPinPair);
+    placePinGroup(sx + 6, sy + 4, pairs.map((p) => ({ text: p.outName, lookup: p.full })), "feedback pin-out-style", "pin-out", `fb_out_${idx}`, e.from, e.to);
+    placePinGroup(tx - 6, ty + 4, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "feedback pin-in-style", "pin-in", `fb_in_${idx}`, e.from, e.to);
+  });
+
+  // 4. Right Output Rail
+  const maxBlockRight = Math.max(400, ...nodes.map((n) => boxes[n.id].x + boxes[n.id].w));
+  const OUT_RAIL_X = maxBlockRight + 115;
+  let outSkipLane = 0;
+  (graph.finalOutputs || []).forEach((o, idx) => {
+    const b = boxes[o.from];
+    if (!b) return;
+    const py = nextPortY(o.from, "out");
+    const sx = b.x + b.w;
+    const blocking = nodes.map((n) => boxes[n.id]).filter((bx) => bx.col > b.col && py >= bx.y - 12 && py <= bx.y + bx.h + 12);
+    let d = "";
+    if (blocking.length === 0) {
+      d = `M ${sx} ${py} L ${OUT_RAIL_X} ${py}`;
+    } else {
+      const clearY = Math.max(...blocking.map((bx) => bx.y + bx.h)) + 28 + outSkipLane * 22;
+      outSkipLane++;
+      const turnX = Math.max(sx + 24, (colRight[b.col] || sx) + 24);
+      d = `M ${sx} ${py} L ${turnX} ${py} L ${turnX} ${clearY} L ${OUT_RAIL_X} ${clearY}`;
+    }
+    svg.appendChild(makeSvgEl("path", { d, class: "svg-wire out", "data-from": o.from, "marker-end": "url(#arrow-out)" }));
+    wireCount++;
+    placePinGroup(sx + 8, py - 2, [{ text: o.label, lookup: o.label }], "out pin-out-style", "pin-out", `out_${idx}`, o.from, "");
+  });
+
+  // @cell Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)
+  const blkWriteTot = {}, blkReadTot = {}, blkWriteUsed = {}, blkReadUsed = {};
+  storeEdges.forEach((e) => {
+    const isWrite = e.storeRole === "write";
+    const blkId = isWrite ? e.from : e.to;
+    if (isWrite) blkWriteTot[blkId] = (blkWriteTot[blkId] || 0) + 1;
+    else blkReadTot[blkId] = (blkReadTot[blkId] || 0) + 1;
+  });
+
+  const storeWColor = dark ? "#f59e0b" : "#d97706";
+  const storeRColor = dark ? "#38bdf8" : "#0284c7";
+  const storesById = {};
+  (graph.stores || []).forEach((st) => { storesById[st.id] = { writes: [], reads: [] }; });
+  storeEdges.forEach((e, idx) => {
+    const isWrite = e.storeRole === "write";
+    const stId = isWrite ? e.to : e.from;
+    if (!storesById[stId]) storesById[stId] = { writes: [], reads: [] };
+    (isWrite ? storesById[stId].writes : storesById[stId].reads).push({ e, idx });
+  });
+
+  Object.entries(storesById).forEach(([stId, bucket]) => {
+    const storeBox = boxes[stId];
+    if (!storeBox) return;
+    const writeTrunkX = storeBox.x + storeBox.w * 0.34;
+    const readTrunkX = storeBox.x + storeBox.w * 0.66;
+    const storeTopY = storeBox.y;
+    const writeBusY = storeTopY - 46;
+    const readBusY = storeTopY - 24;
+
+    // 1 shared Write Highway trunk into store
+    if (bucket.writes.length > 0) {
+      const tapXs = [writeTrunkX];
+      bucket.writes.forEach(({ e, idx }) => {
+        const blockBox = boxes[e.from];
+        if (!blockBox) return;
+        const tot = blkWriteTot[e.from] || 1, u = blkWriteUsed[e.from] || 0;
+        blkWriteUsed[e.from] = u + 1;
+        const blkFrac = tot === 1 ? 0.28 : 0.14 + (0.34 * u) / (tot - 1);
+        const blockX = blockBox.x + blockBox.w * blkFrac;
+        const blockY = blockBox.y + blockBox.h;
+        tapXs.push(blockX);
+        // Individual block tap joining the shared Write Highway -> trunk -> store
+        const d = `M ${blockX} ${blockY} L ${blockX} ${writeBusY} L ${writeTrunkX} ${writeBusY} L ${writeTrunkX} ${storeTopY - 2}`;
+        svg.appendChild(makeSvgEl("path", {
+          d, class: "svg-wire store-write", "data-from": e.from, "data-to": e.to,
+          "marker-end": "url(#arrow-store-w)",
+        }));
+        svg.appendChild(makeSvgEl("circle", {
+          cx: blockX, cy: writeBusY, r: 3, fill: storeWColor, "data-from": e.from, "data-to": e.to,
+        }));
+        wireCount++;
+        const pair = splitPinPair(e.label);
+        const lookupKey = e.storeVar || pair.full;
+        placePinGroup(blockX, blockY + 6, [{ text: pair.outName, lookup: lookupKey }], "store-write pin-out-style", "pin-bot", `st_${idx}`, e.from, e.to, true);
+      });
+      // Junction dot where horizontal Write Highway enters the single vertical trunk
+      svg.appendChild(makeSvgEl("circle", { cx: writeTrunkX, cy: writeBusY, r: 3.6, fill: storeWColor }));
+      void tapXs;
+    }
+
+    // 1 shared Read Highway trunk out of store
+    if (bucket.reads.length > 0) {
+      bucket.reads.forEach(({ e, idx }) => {
+        const blockBox = boxes[e.to];
+        if (!blockBox) return;
+        const tot = blkReadTot[e.to] || 1, u = blkReadUsed[e.to] || 0;
+        blkReadUsed[e.to] = u + 1;
+        const blkFrac = tot === 1 ? 0.72 : 0.56 + (0.32 * u) / (tot - 1);
+        const blockX = blockBox.x + blockBox.w * blkFrac;
+        const blockY = blockBox.y + blockBox.h;
+        const d = `M ${readTrunkX} ${storeTopY} L ${readTrunkX} ${readBusY} L ${blockX} ${readBusY} L ${blockX} ${blockY + 2}`;
+        svg.appendChild(makeSvgEl("path", {
+          d, class: "svg-wire store-read", "data-from": e.from, "data-to": e.to,
+          "marker-end": "url(#arrow-store-r)",
+        }));
+        svg.appendChild(makeSvgEl("circle", {
+          cx: blockX, cy: readBusY, r: 3, fill: storeRColor, "data-from": e.from, "data-to": e.to,
+        }));
+        wireCount++;
+        const pair = splitPinPair(e.label);
+        const lookupKey = e.storeVar || pair.full;
+        placePinGroup(blockX, blockY + 6, [{ text: pair.outName, lookup: lookupKey }], "store-read pin-in-style", "pin-bot", `st_${idx}`, e.from, e.to, true);
+      });
+      svg.appendChild(makeSvgEl("circle", { cx: readTrunkX, cy: readBusY, r: 3.6, fill: storeRColor }));
+    }
+  });
+
+  // @cell Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)
+  enableEdges.forEach((e, idx) => {
+    const a = boxes[e.from], b = boxes[e.to];
+    if (!a || !b) return;
+    const tx = b.x + b.w * 0.5;
+    const ty = b.y - 2;
+    let d = "";
+    if (a.isStore) {
+      const sx = a.x + a.w * 0.84;
+      const sy = a.y;
+      const sideX = Math.max(b.x + b.w + 26, sx + 24) + (idx % 3) * 14;
+      const topY = b.y - 24 - (idx % 3) * 14;
+      d = `M ${sx} ${sy} L ${sx} ${sy - 14} L ${sideX} ${sy - 14} L ${sideX} ${topY} L ${tx} ${topY} L ${tx} ${ty}`;
+    } else {
+      const sx = a.x + a.w * 0.5;
+      const sy = a.y;
+      const topY = Math.min(a.y, b.y) - 28 - (idx % 3) * 16;
+      d = `M ${sx} ${sy} L ${sx} ${topY} L ${tx} ${topY} L ${tx} ${ty}`;
+    }
+    svg.appendChild(makeSvgEl("path", {
+      d, class: "svg-wire enable", "data-from": e.from, "data-to": e.to,
+      "marker-end": "url(#arrow-enable)",
+    }));
+    wireCount++;
+    const lbl = e.sourceLabel ? `${e.label} (${e.sourceLabel})` : e.label;
+    placePinGroup(tx, b.y - 6, [{ text: lbl, lookup: e.sourceLabel || e.label }], "enable", "pin-top", `en_${idx}`, e.from, e.to, false);
+  });
+
+  if (uiState.hoveredNodeId && uiState.nodeElements[uiState.hoveredNodeId]) {
+    setHoverFocus(uiState, uiState.hoveredNodeId);
+  } else {
+    setHoverFocus(uiState, null);
+  }
+  renderMinimap(uiState);
+  return wireCount;
+}
+
+// @desc Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap.
+// @in uiState: Object - Shared IDE state
+// @in graphId: string - Function/subsystem ID to render
+// @out wireCount: number - Number of wires rendered on the canvas
+// @writes uiState: set currentGraph and layoutCols
+// @reads uiState: read currentAnalysis
+// @group Renderer | Pipeline
+// @color orange
+function renderGraphPipeline(uiState, graphId) {
+  uiState.hoveredNodeId = null;
+  const stageEl = document.getElementById("stage");
+  if (stageEl) stageEl.classList.remove("has-hover");
+  if (!uiState.currentAnalysis || !uiState.currentAnalysis.graphs[graphId]) {
+    uiState.currentGraph = null;
+    document.getElementById("wireSvg").innerHTML = "";
+    document.getElementById("labelLayer").innerHTML = "";
+    document.getElementById("nodeLayer").innerHTML = `<div style="padding:30px;color:var(--chrome-muted);">No multi-block dataflow graph found for this scope.</div>`;
+    return 0;
+  }
+  const graph = uiState.currentAnalysis.graphs[graphId];
+  uiState.currentGraph = graph;
+  const forwardEdges = graph.edges.filter((e) => !e.feedback && !e.storeRole && !e.enableEdge);
+  const layoutCols = computeTopologicalCols(graph.nodes, forwardEdges);
+  uiState.layoutCols = layoutCols;
+  const cardCount = buildBlockCards(uiState, graph, layoutCols);
+  const boxes = reflowBlockPositions(uiState);
+  const wireCount = drawSignalWires(uiState, boxes);
+  const drawn = renderMinimap(uiState);
+  void cardCount;
+  void drawn;
+  return wireCount;
+}

@@ -1,0 +1,24 @@
+subsystem: saveSideEditorFile
+loc: "side_editor.js:L149-L167"
+desc: Saves the active side-editor file to local disk via /api/write-file and triggers an immediate diagram refresh.
+blocks:
+  renderSideEditorTabs:
+    loc: "side_editor.js:L50-L72"
+    subsystem: subsystems/renderSideEditorTabs.yaml
+    group: "Side Editor | Tabs"
+    triggers: [el · click]
+    desc: "Renders the multi-file tab strip inside the right-side editor pane with dirty indicators (*) and close buttons."
+  refreshActiveGraphFromDisk:
+    loc: "workspace.js:L83-L114"
+    subsystem: subsystems/refreshActiveGraphFromDisk.yaml
+    group: "Workspace | Disk IO"
+    triggers: [async await]
+    desc: Re-reads the active local folder/file or built-in project from disk after a block or side-editor save and re-renders the current scope.
+global_state:
+  uiState:
+    writes:
+      - "renderSideEditorTabs: write uiState"
+      - "refreshActiveGraphFromDisk: write uiState"
+    reads:
+      - "renderSideEditorTabs: read uiState"
+      - "refreshActiveGraphFromDisk: read uiState"

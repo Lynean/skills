@@ -2,6 +2,12 @@
   "name": "Block-Diagram IDE PoC Workspace",
   "projects": [
     {
+      "id": "blockide_ui",
+      "name": "BlockIDE UI (Self-Hosted)",
+      "lang": "javascript",
+      "path": "ide/ui"
+    },
+    {
       "id": "pytorch_catdog",
       "name": "PyTorch Cat/Dog CNN",
       "lang": "python",

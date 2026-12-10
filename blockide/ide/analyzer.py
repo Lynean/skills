@@ -649,14 +649,23 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             body_text = src[brace_pos + 1 : end_pos]
             if is_async and not meta["triggers"]:
                 meta["triggers"].append("async await")
-            # Auto-detect timer / event triggers in JS/C bodies
+            # Auto-detect timer / target-aware event triggers in JS/C bodies
             if not meta["triggers"]:
                 tm = re.search(r"vTaskDelay\s*\(\s*pdMS_TO_TICKS\s*\(\s*(\d+)\s*\)", body_text)
                 if tm:
                     meta["triggers"].append(f"{tm.group(1)}ms FreeRTOS tick")
-                ev_m = re.search(r"addEventListener\s*\(\s*['\"]([^'\"]+)['\"]", body_text)
-                if ev_m:
-                    meta["triggers"].append(f"on {ev_m.group(1)}")
+                seen_trigs: list[str] = []
+                for ev_m in re.finditer(
+                    r"(?:document\.getElementById\s*\(\s*['\"]([^'\"]+)['\"]\s*\)|([A-Za-z_]\w*))\s*\.addEventListener\s*\(\s*['\"]([^'\"]+)['\"]",
+                    body_text,
+                ):
+                    target = f"#{ev_m.group(1)}" if ev_m.group(1) else ev_m.group(2)
+                    trig_lbl = f"{target} · {ev_m.group(3)}"
+                    if trig_lbl not in seen_trigs:
+                        seen_trigs.append(trig_lbl)
+                    if len(seen_trigs) >= 2:
+                        break
+                meta["triggers"].extend(seen_trigs)
             params = [p.strip() for p in raw_p.split(",") if p.strip() and p.strip() != "void"]
             full_str = "\n".join(lines[meta["metaStartLine"] - 1 : end_ln])
             funcs[name] = {
@@ -677,21 +686,35 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
     graphs: dict[str, dict[str, Any]] = {}
 
     call_line_pat = re.compile(
-        r"(?:(?:const|let(?:\s+mut)?|var|[A-Za-z_]\w*(?:\s*\*+)?)\s+)?(\{[^}]+\}|\([^)]+\)|[A-Za-z_]\w*)\s*:?=\s*([A-Za-z_]\w*)\s*\(([^;]*)\)\s*;?"
+        r"(?:(?:const|let(?:\s+mut)?|var|[A-Za-z_]\w*(?:\s*\*+)?)\s+)?(\{[^}]+\}|\([^)]+\)|[A-Za-z_]\w*)\s*:?=\s*(?:await\s+)?([A-Za-z_]\w*)\s*\(([^;]*)\)\s*;?"
     )
-    bare_call_pat = re.compile(r"^\s*([A-Za-z_]\w*)\s*\(([^;]*)\)\s*;?")
+    bare_call_pat = re.compile(r"^\s*(?:await\s+)?([A-Za-z_]\w*)\s*\(([^;]*)\)\s*;?")
+
+    alias_pat = re.compile(r"^(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)")
 
     for fname, body in bodies.items():
         calls: list[dict[str, Any]] = []
+        local_aliases: dict[str, str] = {}
         in_loop = False
         loop_depth = 0
         cur_guard = ""
+        cur_guard_root = ""
         cur_is_err = False
         guard_depth = 0
+        pending_if_desc = ""
+        if_cmt_pat = re.compile(r"^(?://|#|/\*|--)\s*@if\b[:\s-]*(.*)$", re.I)
         for raw_line in body.splitlines():
             line = raw_line.strip()
-            if not line or line.startswith("//"):
+            if not line:
                 continue
+            if line.startswith("//") or line.startswith("/*") or line.startswith("#") or line.startswith("--"):
+                im = if_cmt_pat.match(line)
+                if im:
+                    pending_if_desc = re.sub(r"\*/\s*$", "", im.group(1) or "").strip()
+                continue
+            am = alias_pat.match(line)
+            if am and am.group(1) != am.group(2):
+                local_aliases[am.group(1)] = am.group(2)
             if re.match(r"^(while|for)\s*\(", line):
                 in_loop = True
                 loop_depth = 0
@@ -704,17 +727,35 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             m_catch = re.match(r"^catch\b", line)
             if m_if and "{" in line:
                 cond = m_if.group(1).strip()
-                cur_guard = f"if {cond[:22]}" + ("…" if len(cond) > 22 else "")
+                # Resolve local aliases (e.g. `p` -> `uiState.nodePositions`)
+                m_ident = re.match(r"^(!?\s*)([A-Za-z_]\w*)(.*)$", cond)
+                if m_ident:
+                    neg, ident, rest = m_ident.group(1), m_ident.group(2), m_ident.group(3)
+                    resolved = local_aliases.get(ident, ident)
+                    cond = f"{neg}{resolved}{rest}".strip()
+                    cur_guard_root = resolved.split(".")[0]
+                else:
+                    cur_guard_root = ""
+                if pending_if_desc:
+                    cur_guard = f"if {pending_if_desc}"
+                    pending_if_desc = ""
+                else:
+                    cur_guard = f"if {cond[:36]}" + ("…" if len(cond) > 36 else "")
                 cur_is_err = False
                 guard_depth = 0
             elif m_catch:
+                pending_if_desc = ""
                 cur_guard = "on error"
+                cur_guard_root = ""
                 cur_is_err = True
                 guard_depth = 0
+            else:
+                pending_if_desc = ""
             if cur_guard:
                 guard_depth += line.count("{") - line.count("}")
                 if guard_depth <= 0 and "}" in line:
                     cur_guard = ""
+                    cur_guard_root = ""
                     cur_is_err = False
 
             m = call_line_pat.search(line)
@@ -727,7 +768,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 else:
                     outs = [lhs]
                 args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
-                calls.append({"callee": callee, "args": args, "outs": outs, "inLoop": in_loop, "guard": cur_guard, "isError": cur_is_err})
+                calls.append({"callee": callee, "args": args, "outs": outs, "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
                 continue
 
             mb = bare_call_pat.match(line)
@@ -735,7 +776,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 callee = mb.group(1)
                 raw_args = _split_args(mb.group(2))
                 args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
-                calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "isError": cur_is_err})
+                calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
 
         if len(calls) >= 2:
             g = _build_graph_from_calls(fname, calls, funcs, lang=lang, bodies=bodies, all_src=all_src, lang_pack=lang_pack)
@@ -900,34 +941,7 @@ def _detect_shared_stores(
 
 
 def _smart_store_action(callee: str, var: str, role: str, dst_param: str = "") -> str:
-    low = callee.lower()
-    if role == "write":
-        if "hw_init" in low:
-            return f"clear {var}"
-        if "init" in low or "build" in low:
-            return f"init {var}"
-        if "render" in low or "oled" in low:
-            return f"rasterize {var}"
-        if "queue" in low:
-            return f"push {var}"
-        if "record" in low or "log" in low:
-            return f"append {var}"
-        if "backward" in low or "step" in low or "update" in low or "commit" in low:
-            return f"update {var}"
-        return f"mutate {var}"
-    if "render" in low or "oled" in low:
-        return f"read {var} pixels" if "fb" in var else f"read {var} to draw"
-    if "predict" in low:
-        return f"eval {var}"
-    if "forward" in low:
-        return f"forward {var}"
-    if "summarize" in low:
-        return f"read {var} stats"
-    if "queue" in low:
-        return f"check {var}"
-    if "step" in low:
-        return f"read {var} state"
-    return f"read {var}"
+    return f"write {var}" if role == "write" else f"read {var}"
 
 
 def _build_graph_from_calls(
@@ -950,38 +964,96 @@ def _build_graph_from_calls(
 
     producers: dict[str, tuple[str, str]] = {}
     loop_producers: dict[str, tuple[str, str]] = {}
+    used_outputs: set[tuple[str, str]] = set()
+    parent_param_names = {_clean_param_name(p) for p in funcs.get(parent_fn, {}).get("params", [])}
+
+    # Merge repeated non-chained calls to the same function into 1 block (keep separate only if chained: x2 = f(x1))
+    callee_to_nid: dict[str, str] = {}
+    call_to_nid: dict[int, str] = {}
+    seen_edges: set[tuple[str, str, str, bool, bool]] = set()
+    seen_env: set[tuple[str, str]] = set()
+    seen_final: set[tuple[str, str]] = set()
+
+    # Pre-pass: assign canonical node IDs for loop producers
+    sim_producers: dict[str, str] = {}
     for idx, c in enumerate(calls):
-        nid = f"n{idx}_{c['callee']}"
-        fn_outs = funcs.get(c["callee"], {}).get("outs", [])
-        if c["inLoop"]:
-            for o_idx, o in enumerate(c["outs"]):
-                if o in store_vars:
-                    continue
+        callee = c["callee"]
+        prev_nid = callee_to_nid.get(callee)
+        chained_from_self = bool(prev_nid and any(sim_producers.get(root) == prev_nid for root, _, _ in c["args"]))
+        if prev_nid and not chained_from_self:
+            nid = prev_nid
+        else:
+            nid = f"n{idx}_{callee}"
+            callee_to_nid[callee] = nid
+        call_to_nid[idx] = nid
+        fn_outs = funcs.get(callee, {}).get("outs", [])
+        for o_idx, o in enumerate(c["outs"]):
+            if o in store_vars:
+                continue
+            sim_producers[o] = nid
+            if c["inLoop"]:
                 src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
                 loop_producers[o] = (nid, src_port)
 
-    used_outputs: set[tuple[str, str]] = set()
-
+    created_nids: set[str] = set()
     for idx, c in enumerate(calls):
         callee = c["callee"]
-        nid = f"n{idx}_{callee}"
+        nid = call_to_nid[idx]
         fn_meta = funcs.get(callee, {})
         fn_outs = fn_meta.get("outs", [])
-        nodes.append({
-            "id": nid,
-            "fn": callee,
-            "kind": "block",
-            "title": fn_meta.get("title", _pretty_title(callee)),
-            "file": fn_meta.get("file", ""),
-            "group": fn_meta.get("group"),
-            "color": fn_meta.get("color"),
-            "triggers": fn_meta.get("triggers", []),
-            "guard": c.get("guard", ""),
-            "isError": bool(c.get("isError", False)),
-            "inLoop": c["inLoop"],
-        })
 
-        seen_in_for_node: set[tuple[str, str]] = set()
+        # Resolve `if` guard source: Global State -> Enable wire, Upstream Block -> Enable wire, Env param -> labeled badge, trivial local null check -> omit
+        raw_guard = c.get("guard", "")
+        guard_root = c.get("guardRoot", "")
+        is_err = bool(c.get("isError", False))
+        node_guard = ""
+        if is_err:
+            node_guard = raw_guard
+        elif raw_guard:
+            if guard_root in store_vars:
+                ekey = (stores_map[guard_root]["id"], nid, raw_guard, False, True)
+                if ekey not in seen_edges:
+                    seen_edges.add(ekey)
+                    edges.append({
+                        "from": stores_map[guard_root]["id"],
+                        "to": nid,
+                        "label": raw_guard,
+                        "enableEdge": True,
+                        "sourceLabel": guard_root,
+                        "feedback": False,
+                    })
+            elif guard_root in producers:
+                src_id = producers[guard_root][0]
+                ekey = (src_id, nid, raw_guard, False, True)
+                if src_id != nid and ekey not in seen_edges:
+                    seen_edges.add(ekey)
+                    edges.append({
+                        "from": src_id,
+                        "to": nid,
+                        "label": raw_guard,
+                        "enableEdge": True,
+                        "sourceLabel": guard_root,
+                        "feedback": False,
+                    })
+            elif guard_root in parent_param_names:
+                node_guard = f"{raw_guard} (env)"
+
+        if nid not in created_nids:
+            created_nids.add(nid)
+            nodes.append({
+                "id": nid,
+                "fn": callee,
+                "kind": "block",
+                "title": fn_meta.get("title", _pretty_title(callee)),
+                "file": fn_meta.get("file", ""),
+                "group": fn_meta.get("group"),
+                "color": fn_meta.get("color"),
+                "triggers": fn_meta.get("triggers", []),
+                "guard": node_guard,
+                "isError": is_err,
+                "inLoop": c["inLoop"],
+            })
+
         for root, expr_label, dst_param in c["args"]:
             if not root or root in store_vars:
                 continue
@@ -992,20 +1064,24 @@ def _build_graph_from_calls(
                     field_suffix = expr_label.split(".", 1)[1]
                     src_display = f"{src_port}.{field_suffix}"
                 wire_lbl = f"{src_display} → {dst_param}" if dst_param else src_display
-                if src != nid and (src, wire_lbl) not in seen_in_for_node:
+                ekey = (src, nid, wire_lbl, False, False)
+                if src != nid and ekey not in seen_edges:
+                    seen_edges.add(ekey)
                     edges.append({"from": src, "to": nid, "label": wire_lbl, "feedback": False})
                     used_outputs.add((src, root))
-                    seen_in_for_node.add((src, wire_lbl))
             elif c["inLoop"] and root in loop_producers and loop_producers[root][0] != nid:
                 src, src_port = loop_producers[root]
                 wire_lbl = f"{src_port} → {dst_param} (next tick)" if dst_param else f"{src_port} (next tick)"
-                edges.append({"from": src, "to": nid, "label": wire_lbl, "feedback": True})
-                used_outputs.add((src, root))
+                ekey = (src, nid, wire_lbl, True, False)
+                if ekey not in seen_edges:
+                    seen_edges.add(ekey)
+                    edges.append({"from": src, "to": nid, "label": wire_lbl, "feedback": True})
+                    used_outputs.add((src, root))
             else:
                 env_lbl = f"{expr_label} → {dst_param}" if (dst_param and dst_param != expr_label) else expr_label
-                if ("__env__", env_lbl) not in seen_in_for_node:
+                if (nid, env_lbl) not in seen_env:
+                    seen_env.add((nid, env_lbl))
                     env_inputs.append({"to": nid, "label": env_lbl})
-                    seen_in_for_node.add(("__env__", env_lbl))
 
         if c["inLoop"]:
             for o_idx, o in enumerate(c["outs"]):
@@ -1014,7 +1090,11 @@ def _build_graph_from_calls(
                 matching = [dst_p for r, _, dst_p in c["args"] if r == o]
                 if matching:
                     src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
-                    edges.append({"from": nid, "to": nid, "label": f"{src_port} → {matching[0]} (feedback)", "feedback": True})
+                    fb_lbl = f"{src_port} → {matching[0]} (feedback)"
+                    ekey = (nid, nid, fb_lbl, True, False)
+                    if ekey not in seen_edges:
+                        seen_edges.add(ekey)
+                        edges.append({"from": nid, "to": nid, "label": fb_lbl, "feedback": True})
 
         for o_idx, o in enumerate(c["outs"]):
             if o in store_vars:
@@ -1022,15 +1102,32 @@ def _build_graph_from_calls(
             src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
             producers[o] = (nid, src_port)
 
+    # Track which (nid, src_port) outputs are already consumed by downstream forward/feedback wires
+    consumed_ports: set[tuple[str, str]] = set()
+    for e in edges:
+        if e.get("storeRole") or e.get("enableEdge"):
+            continue
+        src_part = e["label"].split("→")[0].strip().split(".")[0].strip()
+        consumed_ports.add((e["from"], src_part))
+
     for idx, c in enumerate(calls):
-        nid = f"n{idx}_{c['callee']}"
+        nid = call_to_nid[idx]
         fn_outs = funcs.get(c["callee"], {}).get("outs", [])
         for o_idx, o in enumerate(c["outs"]):
             if o in store_vars:
                 continue
             if (nid, o) not in used_outputs:
                 src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
-                final_outputs.append({"from": nid, "label": src_port})
+                if (nid, src_port) not in seen_final:
+                    seen_final.add((nid, src_port))
+                    final_outputs.append({"from": nid, "label": src_port})
+        # Also emit green finalOutput arrows for declared @out pins even when the call-site didn't assign the return value
+        for out_name in fn_outs:
+            if out_name in store_vars:
+                continue
+            if (nid, out_name) not in consumed_ports and (nid, out_name) not in seen_final:
+                seen_final.add((nid, out_name))
+                final_outputs.append({"from": nid, "label": out_name})
 
     store_nodes: list[dict[str, Any]] = []
     for var, st in stores_map.items():
@@ -1045,16 +1142,16 @@ def _build_graph_from_calls(
         seen_store_edges: set[tuple[str, str, str]] = set()
         for call_idx, dst_param, reads, writes in st["accesses"]:
             callee_name = calls[call_idx]["callee"]
-            bnid = f"n{call_idx}_{callee_name}"
+            bnid = call_to_nid[call_idx]
             fmeta = funcs.get(callee_name, {})
             if writes and (bnid, sid, "write") not in seen_store_edges:
-                w_lbl = fmeta.get("writeLabels", {}).get(var) or _smart_store_action(callee_name, var, "write")
+                w_lbl = f"write {var}"
                 edges.append({
                     "from": bnid, "to": sid, "label": w_lbl, "storeVar": var, "storeRole": "write", "feedback": False,
                 })
                 seen_store_edges.add((bnid, sid, "write"))
             if reads and (sid, bnid, "read") not in seen_store_edges:
-                r_lbl = fmeta.get("readLabels", {}).get(var) or _smart_store_action(callee_name, var, "read", dst_param)
+                r_lbl = f"read {var}"
                 edges.append({
                     "from": sid, "to": bnid, "label": r_lbl, "storeVar": var, "storeRole": "read", "feedback": False,
                 })
@@ -1137,24 +1234,43 @@ def _extract_schemas(files: list[dict[str, str]], lang: str, res: dict[str, Any]
                 schemas[vname] = {"type": f"dict ({vname})", "fields": fields}
 
     elif lang == "javascript":
-        # Any returned object literal inside a function (`return { ... };`)
-        for om in re.finditer(r"function\s+([A-Za-z_]\w*)[^{]*\{.*?return\s*\{([^}]+)\}", all_src, re.S):
-            fn_name = om.group(1)
-            fields = []
-            for raw in om.group(2).splitlines():
-                raw = raw.strip().rstrip(",")
-                if not raw or raw.startswith("//"):
+        # Extract fields from JS object literals: both `const name = { ... }` and `return { ... }`
+        def _parse_js_obj_fields(obj_body: str) -> list[dict[str, str]]:
+            fields: list[dict[str, str]] = []
+            depth = 0
+            for raw in obj_body.splitlines():
+                stripped = raw.strip()
+                if not stripped or stripped.startswith("//"):
                     continue
-                if ":" in raw:
-                    k, v = raw.split(":", 1)
-                    fields.append({"name": k.strip(), "value": v.strip()})
-                else:
-                    fields.append({"name": raw, "value": raw})
-            if len(fields) >= 4:
-                info = {"type": f"Object (from {fn_name})", "fields": fields}
-                schemas[fn_name] = info
-                for out_name in res.get("functions", {}).get(fn_name, {}).get("outs", []):
-                    schemas[out_name] = info
+                if depth == 0:
+                    clean = stripped.rstrip(",")
+                    if ":" in clean:
+                        k, v = clean.split(":", 1)
+                        k = k.strip()
+                        if re.match(r"^[A-Za-z_$]\w*$", k):
+                            fields.append({"name": k, "value": v.strip()})
+                    elif re.match(r"^[A-Za-z_$]\w*$", clean):
+                        fields.append({"name": clean, "value": clean})
+                depth += stripped.count("{") + stripped.count("[") - stripped.count("}") - stripped.count("]")
+            return fields
+
+        for fn_name, fn_meta in res.get("functions", {}).items():
+            code = fn_meta.get("code", "")
+            for om in re.finditer(r"(?:(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*|return\s*)\{", code):
+                vname = om.group(1) or ""
+                open_pos = om.end() - 1
+                close_pos = _find_brace_block(code, open_pos)
+                if close_pos <= open_pos:
+                    continue
+                fields = _parse_js_obj_fields(code[open_pos + 1 : close_pos])
+                if len(fields) >= 3:
+                    label_type = f"Object ({vname})" if vname else f"Object (from {fn_name})"
+                    info = {"type": label_type, "fields": fields}
+                    if vname:
+                        schemas[vname] = info
+                    schemas[fn_name] = info
+                    for out_name in fn_meta.get("outs", []):
+                        schemas[out_name] = info
 
     else:  # C: auto-parse every typedef struct / typedef enum and bind to matching variable types
         type_schemas: dict[str, dict[str, Any]] = {}
@@ -1212,3 +1328,263 @@ def analyze_project(files: list[dict[str, str]], lang: str, extra_dir: Path | No
     res.pop("_classAttrs", None)
     res.pop("_varClassTypes", None)
     return res
+
+
+# =============================================================================
+# Hierarchical AI Skeleton Generator (.blockide.map.md)
+# =============================================================================
+def _extract_code_cells(code: str, start_line: int = 1) -> list[dict[str, Any]]:
+    raw_lines = str(code or "").splitlines()
+    cell_pat = re.compile(r"^\s*(?://|#|/\*|--)\s*@cell\b[:\s-]*(.*)$", re.I)
+    cells: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    idx = 0
+    for i, text in enumerate(raw_lines):
+        ln = start_line + i
+        m = cell_pat.match(text)
+        if m:
+            idx += 1
+            desc = re.sub(r"\*/\s*$", "", m.group(1) or "").strip() or f"Step {idx}"
+            current = {"index": idx, "desc": desc, "startLine": ln, "endLine": ln}
+            cells.append(current)
+        elif current is not None and text.strip():
+            current["endLine"] = ln
+    return cells
+
+
+def _rel_loc(fn_meta: dict[str, Any], base_dir: Path | None = None) -> str:
+    fpath = fn_meta.get("filePath") or fn_meta.get("file") or ""
+    if base_dir and fpath:
+        try:
+            fpath = Path(fpath).resolve().relative_to(base_dir.resolve()).as_posix()
+        except Exception:
+            fpath = Path(fpath).name
+    elif fpath:
+        fpath = Path(fpath).name
+    s_ln = fn_meta.get("startLine", 1)
+    e_ln = fn_meta.get("endLine", s_ln)
+    return f"{fpath}:L{s_ln}-L{e_ln}" if fpath else f"L{s_ln}-L{e_ln}"
+
+
+def _yaml_scalar(val: str) -> str:
+    s = str(val or "").replace("\r", " ").replace("\n", " ").strip()
+    if not s:
+        return '""'
+    if any(ch in s for ch in (":", "#", "[", "]", "{", "}", ",", "&", "*", "!", "|", ">", "'", '"', "%", "@", "`")) or s[0] in ("-", "?", " "):
+        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return s
+
+
+def export_skeleton_tree(
+    analysis: dict[str, Any],
+    project_name: str = "Project",
+    base_dir: Path | None = None,
+) -> dict[str, str]:
+    """Generates a progressive-disclosure `.blockide/` YAML skeleton tree:
+    - `index.yaml`: top-level entry, subsystem directory, and shared data schemas
+    - `subsystems/<name>.yaml`: focused per-subsystem blocks, @cells, wires, enable gates, and Global State ops
+    """
+    entry = analysis.get("entry", "")
+    funcs = analysis.get("functions", {})
+    graphs = analysis.get("graphs", {})
+    schemas = analysis.get("schemas", {})
+
+    files_out: dict[str, str] = {}
+
+    # 1. index.yaml
+    idx_lines: list[str] = [
+        f"project: {_yaml_scalar(project_name)}",
+        f"entry: {_yaml_scalar(entry)}",
+        'nav: "Read subsystems/<name>.yaml to drill down, then read only the exact file:Lstart-Lend range."',
+        "subsystems:",
+    ]
+    for gid, g in graphs.items():
+        fn_m = funcs.get(gid, {})
+        loc = _rel_loc(fn_m, base_dir)
+        desc = fn_m.get("desc") or ""
+        child_subs: list[str] = []
+        for n in g.get("nodes", []):
+            cfn = n["fn"]
+            if cfn in graphs and cfn != gid and cfn not in child_subs:
+                child_subs.append(cfn)
+        idx_lines.append(f"  {gid}:")
+        idx_lines.append(f"    loc: {_yaml_scalar(loc)}")
+        if desc:
+            idx_lines.append(f"    desc: {_yaml_scalar(desc)}")
+        if child_subs:
+            idx_lines.append(f"    children: [{', '.join(_yaml_scalar(c) for c in child_subs)}]")
+        idx_lines.append(f"    file: subsystems/{gid}.yaml")
+
+    rich_schemas = {k: v for k, v in schemas.items() if v.get("fields") and any(f.get("name") for f in v["fields"])}
+    if rich_schemas:
+        idx_lines.append("schemas:")
+        for sname, info in rich_schemas.items():
+            fnames = [f["name"] for f in info["fields"] if f.get("name")]
+            idx_lines.append(f"  {sname}:")
+            idx_lines.append(f"    type: {_yaml_scalar(info.get('type', 'Object'))}")
+            idx_lines.append(f"    fields: [{', '.join(_yaml_scalar(x) for x in fnames)}]")
+
+    files_out["index.yaml"] = "\n".join(idx_lines).rstrip() + "\n"
+
+    # 2. subsystems/<gid>.yaml
+    for gid, g in graphs.items():
+        fn_m = funcs.get(gid, {})
+        node_fn = {n["id"]: n["fn"] for n in g.get("nodes", [])}
+        store_var = {s["id"]: s["var"] for s in g.get("stores", [])}
+        slines: list[str] = [
+            f"subsystem: {_yaml_scalar(gid)}",
+            f"loc: {_yaml_scalar(_rel_loc(fn_m, base_dir))}",
+        ]
+        if fn_m.get("desc"):
+            slines.append(f"desc: {_yaml_scalar(fn_m['desc'])}")
+
+        slines.append("blocks:")
+        seen_blocks: set[str] = set()
+        for n in g.get("nodes", []):
+            cfn = n["fn"]
+            if cfn in seen_blocks:
+                continue
+            seen_blocks.add(cfn)
+            cmeta = funcs.get(cfn, {})
+            slines.append(f"  {cfn}:")
+            slines.append(f"    loc: {_yaml_scalar(_rel_loc(cmeta, base_dir))}")
+            if cfn in graphs:
+                slines.append(f"    subsystem: subsystems/{cfn}.yaml")
+            if n.get("group"):
+                slines.append(f"    group: {_yaml_scalar(n['group'])}")
+            if cmeta.get("triggers"):
+                slines.append(f"    triggers: [{', '.join(_yaml_scalar(t) for t in cmeta['triggers'])}]")
+            if cmeta.get("desc"):
+                slines.append(f"    desc: {_yaml_scalar(cmeta['desc'])}")
+            cells = _extract_code_cells(cmeta.get("code", ""), cmeta.get("startLine", 1))
+            if cells:
+                slines.append("    cells:")
+                for cell in cells:
+                    c_lbl = f"{cell['index']} [L{cell['startLine']}-L{cell['endLine']}]: {cell['desc']}"
+                    slines.append(f"      - {_yaml_scalar(c_lbl)}")
+
+        fwd = [e for e in g.get("edges", []) if not e.get("storeRole") and not e.get("enableEdge")]
+        if fwd:
+            slines.append("wires:")
+            seen_w: set[str] = set()
+            for e in fwd:
+                fb = " (feedback)" if e.get("feedback") else ""
+                w_str = f"{node_fn.get(e['from'], e['from'])} --({e['label']})--> {node_fn.get(e['to'], e['to'])}{fb}"
+                if w_str not in seen_w:
+                    seen_w.add(w_str)
+                    slines.append(f"  - {_yaml_scalar(w_str)}")
+
+        enables = [e for e in g.get("edges", []) if e.get("enableEdge")]
+        if enables:
+            slines.append("enable_gates:")
+            seen_en: set[str] = set()
+            for e in enables:
+                src = store_var.get(e["from"]) or node_fn.get(e["from"], e["from"])
+                en_str = f"{node_fn.get(e['to'], e['to'])} <- {e['label']} (from {src})"
+                if en_str not in seen_en:
+                    seen_en.add(en_str)
+                    slines.append(f"  - {_yaml_scalar(en_str)}")
+
+        store_e = [e for e in g.get("edges", []) if e.get("storeRole")]
+        if store_e:
+            by_store: dict[str, dict[str, list[str]]] = {}
+            for e in store_e:
+                v = e.get("storeVar") or store_var.get(e["to"] if e["storeRole"] == "write" else e["from"], "state")
+                by_store.setdefault(v, {"writes": [], "reads": []})
+                if e["storeRole"] == "write":
+                    entry_s = f"{node_fn.get(e['from'], e['from'])}: {e['label']}"
+                    if entry_s not in by_store[v]["writes"]:
+                        by_store[v]["writes"].append(entry_s)
+                else:
+                    entry_s = f"{node_fn.get(e['to'], e['to'])}: {e['label']}"
+                    if entry_s not in by_store[v]["reads"]:
+                        by_store[v]["reads"].append(entry_s)
+            slines.append("global_state:")
+            for v, ops in by_store.items():
+                slines.append(f"  {v}:")
+                if ops["writes"]:
+                    slines.append("    writes:")
+                    for w in ops["writes"]:
+                        slines.append(f"      - {_yaml_scalar(w)}")
+                if ops["reads"]:
+                    slines.append("    reads:")
+                    for r in ops["reads"]:
+                        slines.append(f"      - {_yaml_scalar(r)}")
+
+        files_out[f"subsystems/{gid}.yaml"] = "\n".join(slines).rstrip() + "\n"
+
+    return files_out
+
+
+def write_skeleton_dir(
+    analysis: dict[str, Any],
+    base_dir: Path,
+    project_name: str = "Project",
+) -> tuple[Path, list[str], int]:
+    """Writes `.blockide/index.yaml` and `.blockide/subsystems/*.yaml` inside `base_dir`."""
+    tree = export_skeleton_tree(analysis, project_name=project_name, base_dir=base_dir)
+    out_root = base_dir / ".blockide"
+    subs_dir = out_root / "subsystems"
+    subs_dir.mkdir(parents=True, exist_ok=True)
+    # Remove stale subsystem YAML files no longer present
+    expected_subs = {Path(rel).name for rel in tree if rel.startswith("subsystems/")}
+    for old in subs_dir.glob("*.yaml"):
+        if old.name not in expected_subs:
+            old.unlink(missing_ok=True)
+    written: list[str] = []
+    total_bytes = 0
+    for rel, content in tree.items():
+        fp = out_root / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(content, encoding="utf-8")
+        written.append(rel)
+        total_bytes += len(content.encode("utf-8"))
+    return out_root, written, total_bytes
+
+
+def _cli_main() -> None:
+    import argparse
+    import json as _json
+
+    parser = argparse.ArgumentParser(description="Analyze a BlockIDE codebase and export its hierarchical .blockide/ YAML skeleton.")
+    parser.add_argument("target", help="Folder or source file to analyze")
+    parser.add_argument("--lang", default="", help="Language override (python, javascript, c, rust, go, ...)")
+    parser.add_argument("--format", choices=["yaml", "json"], default="yaml", help="Output format")
+    parser.add_argument("--write-skeleton", action="store_true", help="Write .blockide/index.yaml and .blockide/subsystems/*.yaml into target folder")
+    args = parser.parse_args()
+
+    target = Path(args.target).resolve()
+    ext_map = {".py": "python", ".js": "javascript", ".mjs": "javascript", ".ts": "javascript", ".c": "c", ".h": "c", ".rs": "rust", ".go": "go"}
+    if target.is_file():
+        files = [{"name": target.name, "path": str(target), "content": target.read_text(encoding="utf-8", errors="replace")}]
+        lang = args.lang or ext_map.get(target.suffix.lower(), "javascript")
+        base_dir = target.parent
+    else:
+        raw_files = sorted([p for p in target.rglob("*") if p.is_file() and p.suffix.lower() in ext_map and "node_modules" not in p.parts and ".git" not in p.parts])
+        lang = args.lang
+        if not lang and raw_files:
+            counts: dict[str, int] = {}
+            for p in raw_files:
+                l = ext_map[p.suffix.lower()]
+                counts[l] = counts.get(l, 0) + 1
+            lang = max(counts, key=lambda k: counts[k])
+        lang = lang or "python"
+        files = [{"name": p.name, "path": str(p), "content": p.read_text(encoding="utf-8", errors="replace")} for p in raw_files if ext_map.get(p.suffix.lower()) == lang]
+        base_dir = target
+
+    res = analyze_project(files, lang, extra_dir=base_dir)
+    if args.format == "json":
+        print(_json.dumps(res, indent=2))
+        return
+
+    if args.write_skeleton:
+        out_root, written, total_bytes = write_skeleton_dir(res, base_dir=base_dir, project_name=target.name)
+        print(f"Wrote {out_root} ({len(written)} YAML files, {total_bytes} bytes total)")
+    else:
+        tree = export_skeleton_tree(res, project_name=target.name, base_dir=base_dir)
+        print(tree["index.yaml"])
+
+
+if __name__ == "__main__":
+    _cli_main()

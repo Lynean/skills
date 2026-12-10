@@ -1,0 +1,21 @@
+subsystem: renderSideEditorTabs
+loc: "side_editor.js:L50-L72"
+desc: "Renders the multi-file tab strip inside the right-side editor pane with dirty indicators (*) and close buttons."
+blocks:
+  closeSideEditorTab:
+    loc: "side_editor.js:L95-L111"
+    subsystem: subsystems/closeSideEditorTab.yaml
+    group: "Side Editor | Tabs"
+    desc: "Closes one file tab in the right-side editor, hiding the pane completely if it was the last open tab."
+  switchSideEditorTab:
+    loc: "side_editor.js:L79-L88"
+    group: "Side Editor | Tabs"
+    desc: Activates an already-open file tab in the right-side editor and refreshes its textarea and line gutter.
+global_state:
+  uiState:
+    writes:
+      - "closeSideEditorTab: write uiState"
+      - "switchSideEditorTab: write uiState"
+    reads:
+      - "closeSideEditorTab: read uiState"
+      - "switchSideEditorTab: read uiState"

@@ -1,0 +1,479 @@
+// BlockIDE UI — Workspace Tabs, Local Disk Browser, Breadcrumbs, Ctrl+K Search, Zoom/Pan, Verify & Live Web Snake
+
+// @desc Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas.
+// @in uiState: Object - Shared IDE state
+// @out depth: number - Current navigation stack depth
+// @reads uiState: read navStack and currentAnalysis
+// @group Workspace | Navigation
+function renderBreadcrumbs(uiState) {
+  const bc = document.getElementById("breadcrumbs");
+  bc.innerHTML = "";
+  uiState.navStack.forEach((gid, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement("span");
+      sep.textContent = ">";
+      sep.style.color = "var(--chrome-muted)";
+      bc.appendChild(sep);
+    }
+    const fn = uiState.currentAnalysis && uiState.currentAnalysis.functions[gid];
+    const span = document.createElement("span");
+    span.className = `crumb ${idx === uiState.navStack.length - 1 ? "current" : ""}`;
+    span.textContent = fn ? `${fn.title} (${gid})` : gid;
+    if (idx < uiState.navStack.length - 1) {
+      span.addEventListener("click", () => {
+        uiState.navStack = uiState.navStack.slice(0, idx + 1);
+        renderBreadcrumbs(uiState);
+        renderGraphPipeline(uiState, gid);
+      });
+    }
+    bc.appendChild(span);
+  });
+  const depth = uiState.navStack.length;
+  return depth;
+}
+
+// @desc Renders multi-project workspace tabs when opening a folder with .blockide.json, multiple subfolders, or multiple @entry pipelines.
+// @in uiState: Object - Shared IDE state
+// @out tabCount: number - Visible workspace tab count
+// @reads uiState: read currentWorkspaceTabs and activeTabIdx
+// @group Workspace | Tabs
+function renderWorkspaceTabs(uiState) {
+  const bar = document.getElementById("projectTabs");
+  if (!uiState.currentWorkspaceTabs || uiState.currentWorkspaceTabs.length <= 1) {
+    bar.classList.remove("visible");
+    bar.innerHTML = "";
+    return 0;
+  }
+  bar.classList.add("visible");
+  bar.innerHTML = uiState.currentWorkspaceTabs.map((t, idx) =>
+    `<div class="ptab ${idx === uiState.activeTabIdx ? "active" : ""}" data-tidx="${idx}">${escHtml(t.name)} <span style="opacity:0.65;font-size:10px;">(${escHtml(t.lang)})</span></div>`
+  ).join("");
+  bar.querySelectorAll(".ptab").forEach((el) => {
+    el.addEventListener("click", () => activateWorkspaceTab(uiState, Number(el.dataset.tidx)));
+  });
+  const tabCount = uiState.currentWorkspaceTabs.length;
+  return tabCount;
+}
+
+// @desc Activates a specific workspace tab and renders its entry dataflow graph on the single canvas.
+// @in uiState: Object - Shared IDE state
+// @in idx: number - Zero-based tab index
+// @writes uiState: set activeTabIdx, currentAnalysis, navStack
+// @group Workspace | Tabs
+function activateWorkspaceTab(uiState, idx) {
+  const tab = uiState.currentWorkspaceTabs[idx];
+  if (!tab) return;
+  uiState.activeTabIdx = idx;
+  uiState.currentProjectId = `local_${tab.id}`;
+  uiState.currentAnalysis = tab.analysis;
+  uiState.navStack = [tab.entry || tab.analysis.entry];
+  uiState.lastTracedFns = [];
+  uiState.blockVerifyResults = {};
+  renderWorkspaceTabs(uiState);
+  document.getElementById("canvasScroll").scrollTo({ left: 0, top: 0 });
+  renderBreadcrumbs(uiState);
+  renderGraphPipeline(uiState, uiState.navStack[0]);
+}
+
+// @desc Re-reads the active local folder/file or built-in project from disk after a block or side-editor save and re-renders the current scope.
+// @in uiState: Object - Shared IDE state
+// @in statusMsg: string - Banner confirmation message
+// @writes uiState: refresh currentAnalysis and currentWorkspaceTabs
+// @group Workspace | Disk IO
+async function refreshActiveGraphFromDisk(uiState, statusMsg) {
+  const curScope = uiState.navStack[uiState.navStack.length - 1];
+  const curTab = uiState.activeTabIdx;
+  if (uiState.currentLocalPaths) {
+    const r2 = await fetch("/api/open-path", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths: uiState.currentLocalPaths }),
+    });
+    const d2 = await r2.json();
+    if (d2.ok) {
+      uiState.currentWorkspaceTabs = d2.tabs || [];
+      activateWorkspaceTab(uiState, Math.min(curTab, Math.max(0, uiState.currentWorkspaceTabs.length - 1)));
+      if (curScope && uiState.currentAnalysis.graphs[curScope]) {
+        uiState.navStack = curScope === uiState.currentAnalysis.entry ? [curScope] : [uiState.currentAnalysis.entry, curScope];
+        renderBreadcrumbs(uiState);
+        renderGraphPipeline(uiState, curScope);
+      }
+    }
+  } else if (uiState.projects[uiState.currentProjectId]) {
+    const r2 = await fetch("/api/projects");
+    uiState.projects = await r2.json();
+    uiState.currentAnalysis = uiState.projects[uiState.currentProjectId].analysis;
+    const targetScope = uiState.currentAnalysis.graphs[curScope] ? curScope : uiState.currentAnalysis.entry;
+    uiState.navStack = targetScope === uiState.currentAnalysis.entry ? [targetScope] : [uiState.currentAnalysis.entry, targetScope];
+    renderBreadcrumbs(uiState);
+    renderGraphPipeline(uiState, targetScope);
+  }
+  const banner = document.getElementById("testBanner");
+  banner.className = "test-banner pass";
+  banner.textContent = statusMsg;
+}
+
+// @desc Opens a local folder or file path directly from disk via /api/open-path and renders its workspace tabs & graph.
+// @in uiState: Object - Shared IDE state
+// @in pathStr: string - Local filesystem folder or file path
+// @out opened: boolean - True if path analyzed and loaded
+// @writes uiState: set currentLocalPaths and currentWorkspaceTabs
+// @group Workspace | Disk IO
+// @color blue
+async function openLocalDiskPath(uiState, pathStr) {
+  if (!pathStr || !pathStr.trim()) return false;
+  const res = await fetch("/api/open-path", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: pathStr.trim() }),
+  });
+  const data = await res.json();
+  if (!data.ok) { alert("Could not open path: " + data.error); return false; }
+
+  uiState.currentLocalPaths = data.paths;
+  uiState.currentWorkspaceTabs = data.tabs || [{ id: data.label, name: data.label, lang: data.lang, fileCount: data.fileCount, entry: data.analysis.entry, analysis: data.analysis }];
+  uiState.activeTabIdx = 0;
+  document.getElementById("projectSelect").value = "";
+  document.getElementById("chooserOverlay").classList.add("hidden");
+  document.getElementById("playPane").classList.remove("visible");
+  document.getElementById("btnTogglePlay").style.display = "none";
+  document.getElementById("btnReloadDisk").style.display = "inline-block";
+  const banner = document.getElementById("testBanner");
+  banner.className = "test-banner pass";
+  const tabNote = uiState.currentWorkspaceTabs.length > 1 ? ` - ${uiState.currentWorkspaceTabs.length} project tabs (${data.source})` : "";
+  banner.textContent = `Local Disk: ${data.paths.join(", ")}${tabNote} - read directly from disk.`;
+  activateWorkspaceTab(uiState, 0);
+  const opened = true;
+  return opened;
+}
+
+// @desc Selects one of the built-in example projects from the Choose Project overlay or top-bar dropdown.
+// @in uiState: Object - Shared IDE state
+// @in pid: string - Built-in project ID
+// @writes uiState: set currentProjectId, currentAnalysis, navStack
+// @group Workspace | Projects
+function selectBuiltInProject(uiState, pid) {
+  const proj = uiState.projects[pid];
+  if (!proj) return;
+  uiState.currentProjectId = pid;
+  uiState.currentLocalPaths = null;
+  uiState.currentWorkspaceTabs = [];
+  renderWorkspaceTabs(uiState);
+  uiState.currentAnalysis = proj.analysis;
+  uiState.navStack = [proj.analysis.entry];
+  uiState.lastTracedFns = [];
+  uiState.blockVerifyResults = {};
+  document.getElementById("projectSelect").value = pid;
+  document.getElementById("chooserOverlay").classList.add("hidden");
+  document.getElementById("testBanner").className = "test-banner";
+  document.getElementById("playPane").classList.remove("visible");
+  document.getElementById("btnReloadDisk").style.display = "none";
+  document.getElementById("btnTogglePlay").style.display = proj.playable ? "inline-block" : "none";
+  document.getElementById("canvasScroll").scrollTo({ left: 0, top: 0 });
+  renderBreadcrumbs(uiState);
+  renderGraphPipeline(uiState, proj.analysis.entry);
+}
+
+// @desc Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox.
+// @in uiState: Object - Shared IDE state
+// @out workspaceReady: boolean - True once workspace listeners and initial projects are wired
+// @writes uiState: update zoomLevel, projects, blockVerifyResults
+// @trigger DOMContentLoaded / Ctrl+K / wheel
+// @group Workspace | Controls
+// @color blue
+async function initWorkspaceControls(uiState) {
+  const canvasScrollEl = document.getElementById("canvasScroll");
+  const applyZoom = (z) => {
+    uiState.zoomLevel = Math.max(0.45, Math.min(1.6, Math.round(z * 100) / 100));
+    document.getElementById("stageWrap").style.transform = `scale(${uiState.zoomLevel})`;
+    document.getElementById("btnZoomReset").textContent = `${Math.round(uiState.zoomLevel * 100)}%`;
+    renderMinimap(uiState);
+  };
+
+  document.getElementById("btnTheme").addEventListener("click", () => applyUiTheme(uiState, isDarkTheme() ? "light" : "dark"));
+  document.getElementById("btnZoomIn").addEventListener("click", () => applyZoom(uiState.zoomLevel + 0.12));
+  document.getElementById("btnZoomOut").addEventListener("click", () => applyZoom(uiState.zoomLevel - 0.12));
+  document.getElementById("btnZoomReset").addEventListener("click", () => applyZoom(1.0));
+  document.getElementById("btnResetLayout").addEventListener("click", () => {
+    if (!uiState.navStack.length) return;
+    const gid = uiState.navStack[uiState.navStack.length - 1];
+    try { localStorage.removeItem(`blockide_layout_${uiState.currentProjectId}_${gid}`); } catch {}
+    applyZoom(1.0);
+    renderGraphPipeline(uiState, gid);
+  });
+  document.getElementById("btnCollapseAll").addEventListener("click", () => {
+    Object.values(uiState.nodeElements).forEach((card) => {
+      card.classList.remove("expanded");
+      const ch = card.querySelector(".exp-chevron");
+      if (ch) ch.textContent = card.classList.contains("store") ? "inspect" : "expand";
+    });
+    uiState.openSignalKey = null;
+    const boxes = reflowBlockPositions(uiState);
+    drawSignalWires(uiState, boxes);
+  });
+
+  // Canvas zoom, drag-to-pan, and close signal popovers on background click
+  canvasScrollEl.addEventListener("scroll", () => renderMinimap(uiState));
+  canvasScrollEl.addEventListener("wheel", (e) => {
+    if (e.ctrlKey || e.metaKey) { e.preventDefault(); applyZoom(uiState.zoomLevel + (e.deltaY < 0 ? 0.08 : -0.08)); }
+  }, { passive: false });
+  canvasScrollEl.addEventListener("click", () => {
+    // @if signal popover is open
+    if (uiState.openSignalKey !== null) {
+      uiState.openSignalKey = null;
+      const boxes = reflowBlockPositions(uiState);
+      drawSignalWires(uiState, boxes);
+    }
+  });
+  let panning = false, panX = 0, panY = 0, panL = 0, panT = 0;
+  canvasScrollEl.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".block-card") || e.target.closest(".signal-chip")) return;
+    panning = true; panX = e.clientX; panY = e.clientY; panL = canvasScrollEl.scrollLeft; panT = canvasScrollEl.scrollTop;
+    canvasScrollEl.classList.add("panning");
+  });
+  window.addEventListener("pointermove", (e) => {
+    if (!panning) return;
+    canvasScrollEl.scrollLeft = panL - (e.clientX - panX);
+    canvasScrollEl.scrollTop = panT - (e.clientY - panY);
+  });
+  window.addEventListener("pointerup", () => { if (panning) { panning = false; canvasScrollEl.classList.remove("panning"); } });
+
+  // Local Disk Browser modal
+  const browseModal = document.getElementById("browseModal");
+  const browseDirInput = document.getElementById("browseDirInput");
+  const browseList = document.getElementById("browseList");
+  const loadBrowseDir = async (dirPath = "") => {
+    const res = await fetch(`/api/browse?dir=${encodeURIComponent(dirPath)}`);
+    const data = await res.json();
+    if (!data.ok) return;
+    uiState.browseCurDir = data.dir;
+    uiState.browseParentDir = data.parent || "";
+    browseDirInput.value = data.dir;
+    browseList.innerHTML = data.entries.map((e, idx) =>
+      `<div class="search-item" data-idx="${idx}">
+        <span><span class="badge" style="margin-right:6px;">${e.kind === "dir" ? "DIR" : "FILE"}</span><strong>${escHtml(e.name)}</strong></span>
+        <span style="color:var(--chrome-muted);font-size:11px;">${e.kind === "dir" ? "Open folder" : "Render file"}</span>
+      </div>`
+    ).join("") || `<div style="color:var(--chrome-muted);font-size:12px;padding:10px;">No folders or supported source files here.</div>`;
+    browseList.querySelectorAll(".search-item").forEach((el) => {
+      el.addEventListener("click", () => {
+        const entry = data.entries[Number(el.dataset.idx)];
+        if (entry.kind === "dir") loadBrowseDir(entry.path);
+        else { browseModal.classList.remove("open"); openLocalDiskPath(uiState, entry.path); }
+      });
+    });
+  };
+  const openLocalBrowser = (title) => {
+    document.getElementById("browseTitle").textContent = title;
+    browseModal.classList.add("open");
+    loadBrowseDir(uiState.browseCurDir);
+  };
+  document.getElementById("btnCloseBrowse").addEventListener("click", () => browseModal.classList.remove("open"));
+  browseModal.addEventListener("click", (e) => { if (e.target === browseModal) browseModal.classList.remove("open"); });
+  document.getElementById("btnBrowseUp").addEventListener("click", () => { if (uiState.browseParentDir) loadBrowseDir(uiState.browseParentDir); });
+  document.getElementById("btnBrowseGo").addEventListener("click", () => loadBrowseDir(browseDirInput.value));
+  browseDirInput.addEventListener("keydown", (e) => { if (e.key === "Enter") loadBrowseDir(browseDirInput.value); });
+  document.getElementById("btnBrowseOpenFolder").addEventListener("click", () => { browseModal.classList.remove("open"); openLocalDiskPath(uiState, uiState.browseCurDir); });
+  document.getElementById("btnOpenFolder").addEventListener("click", () => openLocalBrowser("Browse Local Folder"));
+  document.getElementById("btnChooserFolder").addEventListener("click", () => openLocalBrowser("Browse Local Folder"));
+  document.getElementById("btnOpenFile").addEventListener("click", () => openLocalBrowser("Browse Local Source File"));
+  document.getElementById("btnChooserFile").addEventListener("click", () => openLocalBrowser("Browse Local Source File"));
+  document.getElementById("btnOpenPathInput").addEventListener("click", () => openLocalDiskPath(uiState, document.getElementById("localPathInput").value));
+  document.getElementById("localPathInput").addEventListener("keydown", (e) => { if (e.key === "Enter") openLocalDiskPath(uiState, e.target.value); });
+  document.getElementById("btnOpenChooser").addEventListener("click", () => document.getElementById("chooserOverlay").classList.remove("hidden"));
+  document.getElementById("btnReloadDisk").addEventListener("click", () => refreshActiveGraphFromDisk(uiState, "Reloaded from local disk."));
+  document.getElementById("btnExportSkeleton").addEventListener("click", async () => {
+    if (!uiState.currentAnalysis) return;
+    const banner = document.getElementById("testBanner");
+    const targetDir = uiState.currentLocalPaths && uiState.currentLocalPaths.length ? uiState.currentLocalPaths[0] : "";
+    const activeTab = uiState.currentWorkspaceTabs && uiState.currentWorkspaceTabs[uiState.activeTabIdx];
+    const projectName = (activeTab && activeTab.name) || (uiState.projects[uiState.currentProjectId] && uiState.projects[uiState.currentProjectId].name) || "Project";
+    const res = await fetch("/api/export-skeleton", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        analysis: uiState.currentAnalysis,
+        projectName,
+        projectId: uiState.currentProjectId || "",
+        targetDir,
+      }),
+    });
+    const data = await res.json();
+    banner.style.display = "block";
+    if (data.ok) {
+      banner.className = "test-banner pass";
+      banner.textContent = `EXPORTED AI SKELETON: ${data.path} (${data.fileCount} YAML files, ${data.bytes} bytes)`;
+      if (navigator.clipboard && data.indexYaml) {
+        navigator.clipboard.writeText(data.indexYaml).catch(() => {});
+      }
+    } else {
+      banner.className = "test-banner fail";
+      banner.textContent = `EXPORT FAILED: ${data.error || "Unknown error"}`;
+    }
+  });
+  document.getElementById("projectSelect").addEventListener("change", (e) => { if (e.target.value) selectBuiltInProject(uiState, e.target.value); });
+  document.getElementById("btnTogglePlay").addEventListener("click", () => {
+    document.getElementById("playPane").classList.toggle("visible");
+    setTimeout(() => renderMinimap(uiState), 50);
+  });
+
+  // Ctrl+K Quick Search & Custom Code modals
+  const searchModal = document.getElementById("searchModal");
+  const searchInput = document.getElementById("searchInput");
+  const searchList = document.getElementById("searchList");
+  const customModal = document.getElementById("customModal");
+  const renderSearchResults = (q) => {
+    if (!uiState.currentAnalysis) return;
+    const ql = q.trim().toLowerCase();
+    const items = [];
+    Object.entries(uiState.currentAnalysis.graphs || {}).forEach(([gid, g]) => {
+      (g.nodes || []).forEach((n) => {
+        if (!ql || n.title.toLowerCase().includes(ql) || n.fn.toLowerCase().includes(ql)) items.push({ title: n.title, sub: `${n.fn}() in ${gid}`, gid, nid: n.id });
+      });
+      (g.stores || []).forEach((s) => {
+        if (!ql || s.var.toLowerCase().includes(ql)) items.push({ title: `STATE: ${s.var}`, sub: `Global State in ${gid}`, gid, nid: s.id });
+      });
+    });
+    searchList.innerHTML = items.slice(0, 14).map((it, idx) =>
+      `<div class="search-item" data-idx="${idx}"><strong>${escHtml(it.title)}</strong><span style="color:var(--chrome-muted);font-size:11px;">${escHtml(it.sub)}</span></div>`
+    ).join("") || `<div style="color:var(--chrome-muted);font-size:12px;padding:8px;">No matching blocks</div>`;
+    searchList.querySelectorAll(".search-item").forEach((el) => {
+      el.addEventListener("click", () => {
+        const it = items[Number(el.dataset.idx)];
+        uiState.navStack = it.gid === uiState.currentAnalysis.entry ? [it.gid] : [uiState.currentAnalysis.entry, it.gid];
+        renderBreadcrumbs(uiState);
+        renderGraphPipeline(uiState, it.gid);
+        searchModal.classList.remove("open");
+        const p = uiState.nodePositions[it.nid];
+        if (p) {
+          canvasScrollEl.scrollTo({ left: Math.max(0, p.x * uiState.zoomLevel - 160), top: Math.max(0, p.y * uiState.zoomLevel - 120), behavior: "smooth" });
+          setHoverFocus(uiState, it.nid);
+          setTimeout(() => setHoverFocus(uiState, null), 1600);
+        }
+      });
+    });
+  };
+  const openSearch = () => { searchModal.classList.add("open"); searchInput.value = ""; renderSearchResults(""); setTimeout(() => searchInput.focus(), 20); };
+  document.getElementById("btnSearch").addEventListener("click", openSearch);
+  searchInput.addEventListener("input", () => renderSearchResults(searchInput.value));
+  searchModal.addEventListener("click", (e) => { if (e.target === searchModal) searchModal.classList.remove("open"); });
+  document.getElementById("btnCustom").addEventListener("click", () => customModal.classList.add("open"));
+  document.getElementById("btnChooserCustom").addEventListener("click", () => { document.getElementById("chooserOverlay").classList.add("hidden"); customModal.classList.add("open"); });
+  document.getElementById("btnCloseModal").addEventListener("click", () => customModal.classList.remove("open"));
+  document.getElementById("btnAnalyzeCustom").addEventListener("click", async () => {
+    const res = await fetch("/api/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lang: document.getElementById("customLang").value, code: document.getElementById("customInput").value }),
+    });
+    const data = await res.json();
+    if (!data.ok) { alert("Parse error: " + data.error); return; }
+    uiState.currentAnalysis = data.analysis;
+    uiState.navStack = [data.analysis.entry];
+    renderBreadcrumbs(uiState);
+    renderGraphPipeline(uiState, data.analysis.entry);
+    customModal.classList.remove("open");
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openSearch(); }
+    else if (e.key === "Escape") { searchModal.classList.remove("open"); customModal.classList.remove("open"); browseModal.classList.remove("open"); }
+  });
+
+  // Run & Verify button
+  document.getElementById("btnRunTests").addEventListener("click", async () => {
+    const banner = document.getElementById("testBanner");
+    banner.className = "test-banner pass";
+    banner.textContent = "Running sandbox tests & verifying @example blocks...";
+    const [testRes, verifyRes] = await Promise.all([
+      fetch(`/api/test?project=${encodeURIComponent(uiState.currentProjectId)}`).then((r) => r.json()),
+      fetch(`/api/verify-blocks?project=${encodeURIComponent(uiState.currentProjectId)}`).then((r) => r.json()),
+    ]);
+    if (verifyRes.ok && verifyRes.blocks) {
+      uiState.blockVerifyResults = verifyRes.blocks;
+      if (uiState.navStack.length) renderGraphPipeline(uiState, uiState.navStack[uiState.navStack.length - 1]);
+    }
+    const verifiedCount = Object.values(uiState.blockVerifyResults).filter((b) => b.status === "pass").length;
+    banner.className = `test-banner ${testRes.ok ? "pass" : "fail"}`;
+    banner.textContent = (testRes.ok ? "PASS: " : "FAIL: ") + testRes.output + (verifiedCount ? `  |  Per-block @example badges verified: ${verifiedCount}` : "");
+  });
+
+  // Live Web Snake Sandbox tester
+  if (typeof WebSnake !== "undefined") {
+    const canvas = document.getElementById("snakeCanvas");
+    const ctx = canvas.getContext("2d");
+    let snakeState = WebSnake.createWebSnake(18, 14);
+    window.__liveSnakeState = snakeState;
+    let playing = false, snakeTimer = null;
+    const highlightFns = (fnNames) => {
+      uiState.lastTracedFns = fnNames;
+      Object.values(uiState.nodeElements).forEach((el) => {
+        el.classList.toggle("traced", fnNames.includes(el.dataset.fn));
+        if (el._refreshStoreBody) el._refreshStoreBody();
+      });
+      if (uiState.currentGraph) {
+        const boxes = reflowBlockPositions(uiState);
+        drawSignalWires(uiState, boxes);
+      }
+    };
+    const runTick = () => {
+      const traced = [];
+      WebSnake.stepWebSnake(snakeState, Math.random, (id) => traced.push(id));
+      WebSnake.renderWebSnake(ctx, snakeState, 20);
+      document.getElementById("liveScore").textContent = snakeState.score;
+      document.getElementById("liveTick").textContent = snakeState.tickCount;
+      if (traced.length) {
+        highlightFns(traced);
+        document.getElementById("traceLog").textContent = `Tick #${snakeState.tickCount} (${snakeState.direction}):\n` + traced.join(" -> ");
+      }
+      if (!snakeState.alive || snakeState.won) { playing = false; document.getElementById("btnPlayPause").textContent = "Play"; clearTimeout(snakeTimer); }
+    };
+    const schedule = () => { if (!playing) return; runTick(); if (playing) snakeTimer = setTimeout(schedule, snakeState.speedMs); };
+    document.getElementById("btnPlayPause").addEventListener("click", () => {
+      if (!snakeState.alive || snakeState.won) { snakeState = WebSnake.createWebSnake(18, 14); window.__liveSnakeState = snakeState; }
+      playing = !playing;
+      document.getElementById("btnPlayPause").textContent = playing ? "Pause" : "Play";
+      if (playing) schedule(); else clearTimeout(snakeTimer);
+    });
+    document.getElementById("btnStepOnce").addEventListener("click", () => { playing = false; clearTimeout(snakeTimer); document.getElementById("btnPlayPause").textContent = "Play"; runTick(); });
+    document.getElementById("btnResetGame").addEventListener("click", () => {
+      playing = false; clearTimeout(snakeTimer); document.getElementById("btnPlayPause").textContent = "Play";
+      snakeState = WebSnake.createWebSnake(18, 14); window.__liveSnakeState = snakeState;
+      WebSnake.renderWebSnake(ctx, snakeState, 20);
+      document.getElementById("liveScore").textContent = "0"; document.getElementById("liveTick").textContent = "0";
+      document.getElementById("traceLog").textContent = "Reset. Ready for tick.";
+      highlightFns([]);
+    });
+    document.querySelectorAll(".dpad button").forEach((btn) => btn.addEventListener("click", () => { WebSnake.queueDirection(snakeState, btn.dataset.dir); highlightFns(["queueDirection"]); }));
+    document.addEventListener("keydown", (e) => {
+      if (uiState.currentProjectId !== "web_snake" || customModal.classList.contains("open")) return;
+      const map = { ArrowUp: "UP", w: "UP", W: "UP", ArrowDown: "DOWN", s: "DOWN", S: "DOWN", ArrowLeft: "LEFT", a: "LEFT", A: "LEFT", ArrowRight: "RIGHT", d: "RIGHT", D: "RIGHT" };
+      if (map[e.key]) { e.preventDefault(); WebSnake.queueDirection(snakeState, map[e.key]); highlightFns(["queueDirection"]); }
+    });
+    WebSnake.renderWebSnake(ctx, snakeState, 20);
+  }
+
+  // Load built-in projects into Choose Project overlay & dropdown
+  const res = await fetch("/api/projects");
+  uiState.projects = await res.json();
+  const sel = document.getElementById("projectSelect");
+  const grid = document.getElementById("chooserGrid");
+  sel.innerHTML = `<option value="">Choose Project...</option>`;
+  grid.innerHTML = "";
+  Object.values(uiState.projects).forEach((p) => {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = `${p.name} (${p.badge})`;
+    sel.appendChild(opt);
+    const card = document.createElement("div");
+    card.className = "chooser-item";
+    card.innerHTML = `<div class="proj-head"><span class="proj-name">${escHtml(p.name)}</span><span class="badge">${escHtml(p.badge)}</span></div><div class="proj-desc">${escHtml(p.desc)}</div>`;
+    card.addEventListener("click", () => selectBuiltInProject(uiState, p.id));
+    grid.appendChild(card);
+  });
+
+  const initOpen = new URLSearchParams(window.location.search).get("open");
+  if (initOpen) await openLocalDiskPath(uiState, initOpen);
+
+  const workspaceReady = true;
+  return workspaceReady;
+}

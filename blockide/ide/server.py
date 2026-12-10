@@ -16,10 +16,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "ide"))
-from analyzer import analyze_project, load_language_packs  # noqa: E402
+from analyzer import analyze_project, load_language_packs, write_skeleton_dir  # noqa: E402
 from spec_runner import verify_project_blocks  # noqa: E402
 
 PROJECTS = {
+    "blockide_ui": {
+        "name": "BlockIDE UI (Self-Hosted)",
+        "lang": "javascript",
+        "badge": "Self-Hosted UI",
+        "desc": "The Block-Diagram IDE's own modular JS frontend (state, syntax, layout, renderer, side_editor, workspace, app).",
+        "files": [
+            "ide/ui/state.js",
+            "ide/ui/syntax.js",
+            "ide/ui/layout.js",
+            "ide/ui/renderer.js",
+            "ide/ui/side_editor.js",
+            "ide/ui/workspace.js",
+            "ide/ui/app.js",
+        ],
+        "test_cmd": ["node", str(ROOT / "ide" / "ui" / "test_ui_core.mjs")],
+    },
     "pytorch_catdog": {
         "name": "PyTorch Cat/Dog CNN",
         "lang": "python",
@@ -358,6 +374,39 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
                 return self._send_json({"ok": True, "lang": lang, "fileCount": len(use_files), "analysis": analysis})
             except Exception as exc:
                 return self._send_json({"ok": False, "error": str(exc)}, 400)
+
+        if parsed.path == "/api/export-skeleton":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw)
+            analysis = body.get("analysis")
+            project_name = body.get("projectName") or "Project"
+            target_dir_str = body.get("targetDir") or ""
+            project_id = body.get("projectId") or ""
+            base_dir = Path(target_dir_str).resolve() if target_dir_str else None
+            if base_dir and base_dir.is_file():
+                base_dir = base_dir.parent
+            if not base_dir and project_id in PROJECTS:
+                first_f = ROOT / PROJECTS[project_id]["files"][0]
+                base_dir = first_f.parent
+            if not base_dir:
+                base_dir = ROOT
+            if not analysis and project_id in PROJECTS:
+                meta = PROJECTS[project_id]
+                files_data = [{"path": str(ROOT / r), "name": Path(r).name, "content": (ROOT / r).read_text(encoding="utf-8")} for r in meta["files"]]
+                analysis = analyze_project(files_data, meta["lang"])
+                project_name = meta["name"]
+            if not analysis:
+                return self._send_json({"ok": False, "error": "No analysis available to export."}, 400)
+            out_root, written, total_bytes = write_skeleton_dir(analysis, base_dir=base_dir, project_name=project_name)
+            idx_text = (out_root / "index.yaml").read_text(encoding="utf-8")
+            return self._send_json({
+                "ok": True,
+                "path": str(out_root),
+                "fileCount": len(written),
+                "bytes": total_bytes,
+                "indexYaml": idx_text,
+            })
 
         return self._send_json({"ok": False, "error": "Not found"}, 404)
 

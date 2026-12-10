@@ -1,5 +1,5 @@
 subsystem: drawSignalWires
-loc: "renderer.js:L444-L882"
+loc: "renderer.js:L452-L890"
 desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
 blocks:
   isDarkTheme:
@@ -11,15 +11,19 @@ blocks:
     group: "State | Utils"
     desc: Creates an SVG element with attributes and optional text content.
   findFreePinY:
-    loc: "layout.js:L73-L118"
+    loc: "layout.js:L100-L145"
     group: "Layout | Pins"
     desc: Finds a collision-free vertical Y coordinate for a pin group so it never overlaps previously placed pins or block boxes.
   lookupSignalSchema:
     loc: "syntax.js:L209-L271"
     group: "Syntax | Schemas"
     desc: "Looks up the data type, struct/dict fields, or live Web Snake runtime values for any clicked signal pin."
+  escHtml:
+    loc: "state.js:L44-L47"
+    group: "State | Utils"
+    desc: "Escapes HTML special characters (&, <, >) for safe DOM/SVG rendering."
   splitPinPair:
-    loc: "layout.js:L52-L62"
+    loc: "layout.js:L79-L89"
     group: "Layout | Pins"
     desc: "Splits a \"src -> dst\" signal string into separate output-pin and input-pin names."
   setHoverFocus:
@@ -27,9 +31,11 @@ blocks:
     group: "Renderer | Interactions"
     desc: "Highlights a hovered block along with its directly connected wires, pins, and neighbor blocks while dimming unrelated elements."
   renderMinimap:
-    loc: "layout.js:L247-L296"
+    loc: "layout.js:L274-L323"
     group: "Layout | Minimap"
     desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
+wires:
+  - "lookupSignalSchema --(schema.type → raw)--> escHtml"
 enable_gates:
   - "setHoverFocus <- if uiState.hoveredNodeId && uiState.nod… (from uiState)"
 global_state:

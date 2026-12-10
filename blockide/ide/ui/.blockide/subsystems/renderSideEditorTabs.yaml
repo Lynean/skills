@@ -2,6 +2,10 @@ subsystem: renderSideEditorTabs
 loc: "side_editor.js:L62-L84"
 desc: "Renders the multi-file tab strip inside the right-side editor pane with dirty indicators (*) and close buttons."
 blocks:
+  escHtml:
+    loc: "state.js:L44-L47"
+    group: "State | Utils"
+    desc: "Escapes HTML special characters (&, <, >) for safe DOM/SVG rendering."
   closeSideEditorTab:
     loc: "side_editor.js:L107-L123"
     subsystem: subsystems/closeSideEditorTab.yaml

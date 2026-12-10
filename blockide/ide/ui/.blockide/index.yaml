@@ -13,16 +13,16 @@ subsystems:
     children: [drawSignalWires]
     file: subsystems/attachCardInteractions.yaml
   buildBlockCards:
-    loc: "renderer.js:L135-L435"
+    loc: "renderer.js:L135-L443"
     desc: "Builds all draggable, in-place expandable HTML block cards (subsystems, leaf blocks, library blocks, and Global State store cards) into #nodeLayer."
-    children: [renderGraphPipeline, drawSignalWires, openFileInSideEditor, refreshActiveGraphFromDisk, attachCardInteractions]
+    children: [renderBreadcrumbs, renderGraphPipeline, drawSignalWires, openFileInSideEditor, refreshActiveGraphFromDisk, attachCardInteractions]
     file: subsystems/buildBlockCards.yaml
   drawSignalWires:
-    loc: "renderer.js:L444-L882"
+    loc: "renderer.js:L452-L890"
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
     file: subsystems/drawSignalWires.yaml
   renderGraphPipeline:
-    loc: "renderer.js:L892-L923"
+    loc: "renderer.js:L900-L931"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
     children: [buildBlockCards, drawSignalWires]
     file: subsystems/renderGraphPipeline.yaml
@@ -52,29 +52,34 @@ subsystems:
     children: [renderSideEditorTabs, refreshActiveGraphFromDisk]
     file: subsystems/saveSideEditorFile.yaml
   initSideEditor:
-    loc: "side_editor.js:L188-L228"
+    loc: "side_editor.js:L188-L295"
     desc: "Wires the resizable vertical splitter, Ctrl+S save shortcut, and textarea input/scroll listeners for the side editor pane."
-    children: [saveSideEditorFile]
+    children: [renderSideEditorTabs, saveSideEditorFile]
     file: subsystems/initSideEditor.yaml
+  renderBreadcrumbs:
+    loc: "workspace.js:L8-L74"
+    desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
+    children: [renderGraphPipeline, openFileInSideEditor]
+    file: subsystems/renderBreadcrumbs.yaml
   activateWorkspaceTab:
     loc: "workspace.js:L104-L117"
     desc: Activates a specific workspace tab and renders its entry dataflow graph on the single canvas.
-    children: [renderGraphPipeline]
+    children: [renderBreadcrumbs, renderGraphPipeline]
     file: subsystems/activateWorkspaceTab.yaml
   refreshActiveGraphFromDisk:
     loc: "workspace.js:L124-L155"
     desc: Re-reads the active local folder/file or built-in project from disk after a block or side-editor save and re-renders the current scope.
-    children: [activateWorkspaceTab, renderGraphPipeline]
+    children: [activateWorkspaceTab, renderBreadcrumbs, renderGraphPipeline]
     file: subsystems/refreshActiveGraphFromDisk.yaml
   selectBuiltInProject:
     loc: "workspace.js:L203-L222"
     desc: Selects one of the built-in example projects from the Choose Project overlay or top-bar dropdown.
-    children: [renderGraphPipeline]
+    children: [renderBreadcrumbs, renderGraphPipeline]
     file: subsystems/selectBuiltInProject.yaml
   initWorkspaceControls:
     loc: "workspace.js:L231-L647"
     desc: "Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox."
-    children: [drawSignalWires, activateWorkspaceTab, renderGraphPipeline]
+    children: [drawSignalWires, activateWorkspaceTab, refreshActiveGraphFromDisk, selectBuiltInProject, renderBreadcrumbs, renderGraphPipeline]
     file: subsystems/initWorkspaceControls.yaml
 schemas:
   candRect:

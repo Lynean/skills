@@ -9,11 +9,12 @@ blocks:
     desc: Activates a specific workspace tab and renders its entry dataflow graph on the single canvas.
   renderBreadcrumbs:
     loc: "workspace.js:L8-L74"
+    subsystem: subsystems/renderBreadcrumbs.yaml
     group: "Workspace | Navigation"
     triggers: [span · click]
     desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
   renderGraphPipeline:
-    loc: "renderer.js:L892-L923"
+    loc: "renderer.js:L900-L931"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."

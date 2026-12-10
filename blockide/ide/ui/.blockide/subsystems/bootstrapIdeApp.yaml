@@ -12,7 +12,7 @@ blocks:
     triggers: [async await]
     desc: Fetches declarative language packs from /api/languages and registers their syntax tokens and custom-code dropdown entries into uiState.
   initSideEditor:
-    loc: "side_editor.js:L188-L228"
+    loc: "side_editor.js:L188-L295"
     subsystem: subsystems/initSideEditor.yaml
     group: "Side Editor | Setup"
     triggers: [Ctrl+S / drag splitter]
@@ -24,7 +24,7 @@ blocks:
     triggers: [DOMContentLoaded / Ctrl+K / wheel]
     desc: "Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox."
   renderGraphPipeline:
-    loc: "renderer.js:L892-L923"
+    loc: "renderer.js:L900-L931"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."

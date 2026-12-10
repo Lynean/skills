@@ -1,0 +1,27 @@
+subsystem: renderBreadcrumbs
+loc: "workspace.js:L8-L74"
+desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
+blocks:
+  renderGraphPipeline:
+    loc: "renderer.js:L900-L931"
+    subsystem: subsystems/renderGraphPipeline.yaml
+    group: "Renderer | Pipeline"
+    desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
+  escHtml:
+    loc: "state.js:L44-L47"
+    group: "State | Utils"
+    desc: "Escapes HTML special characters (&, <, >) for safe DOM/SVG rendering."
+  openFileInSideEditor:
+    loc: "side_editor.js:L135-L153"
+    subsystem: subsystems/openFileInSideEditor.yaml
+    group: "Side Editor | IO"
+    triggers: [async await]
+    desc: "Opens a file in the right-side editor (reusing its tab if already open) and scrolls straight to the target block's lines."
+global_state:
+  uiState:
+    writes:
+      - "renderGraphPipeline: write uiState"
+      - "openFileInSideEditor: write uiState"
+    reads:
+      - "renderGraphPipeline: read uiState"
+      - "openFileInSideEditor: read uiState"

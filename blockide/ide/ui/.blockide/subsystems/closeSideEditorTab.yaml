@@ -2,6 +2,10 @@ subsystem: closeSideEditorTab
 loc: "side_editor.js:L107-L123"
 desc: "Closes one file tab in the right-side editor, hiding the pane completely if it was the last open tab."
 blocks:
+  renderMinimap:
+    loc: "layout.js:L274-L323"
+    group: "Layout | Minimap"
+    desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
   switchSideEditorTab:
     loc: "side_editor.js:L91-L100"
     subsystem: subsystems/switchSideEditorTab.yaml
@@ -14,6 +18,7 @@ blocks:
     triggers: [el · click]
     desc: "Renders the multi-file tab strip inside the right-side editor pane with dirty indicators (*) and close buttons."
 enable_gates:
+  - renderMinimap <- if uiState.openEditorTabs.length === 0 (from uiState)
   - switchSideEditorTab <- if uiState.activeEditorPath === filePat… (from uiState)
   - renderSideEditorTabs <- if uiState.activeEditorPath === filePat… (from uiState)
 global_state:
@@ -22,5 +27,6 @@ global_state:
       - "switchSideEditorTab: write uiState"
       - "renderSideEditorTabs: write uiState"
     reads:
+      - "renderMinimap: read uiState"
       - "switchSideEditorTab: read uiState"
       - "renderSideEditorTabs: read uiState"

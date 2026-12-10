@@ -12,7 +12,7 @@ blocks:
     group: "Side Editor | Navigation"
     desc: "Scrolls the side editor to the target block's line range and selects those exact lines."
   renderMinimap:
-    loc: "layout.js:L247-L296"
+    loc: "layout.js:L274-L323"
     group: "Layout | Minimap"
     desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
 global_state:

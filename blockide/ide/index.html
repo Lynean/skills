@@ -239,9 +239,9 @@
       background: var(--chrome-surface); color: #b45309; border: 1px solid #f59e0b;
     }
 
-    /* Live Minimap */
+    /* Live Minimap (anchored inside canvas column so it never overlaps the right-side code editor) */
     .minimap-box {
-      position: fixed; bottom: 16px; right: 16px; z-index: 60;
+      position: absolute; bottom: 16px; right: 16px; z-index: 60;
       background: var(--chrome-bg); border: 1px solid var(--chrome-border);
       border-radius: 8px; padding: 5px; pointer-events: none;
     }
@@ -448,10 +448,13 @@
     }
     .exp-editor-wrap.active { display: block; }
     .exp-editor-pre, .exp-editor {
-      position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 10px 12px;
-      font-family: "Cascadia Code", "Fira Code", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px; line-height: 1.55; tab-size: 4; white-space: pre; border: none; outline: none;
+      position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 10px 12px 28px 12px;
+      font-family: Consolas, "Courier New", ui-monospace, monospace;
+      font-size: 12.5px; line-height: 20px; tab-size: 4; white-space: pre; border: none; outline: none;
+      font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0;
+      letter-spacing: 0; word-spacing: 0; box-sizing: border-box;
     }
+    .exp-editor-pre .tok-cmt, .code-hl-pre .tok-cmt { font-style: normal; }
     .exp-editor-pre {
       color: #d4d4d4; pointer-events: none; overflow: hidden; z-index: 1;
     }
@@ -481,7 +484,7 @@
     .pane-resizer.visible { display: block; }
     .pane-resizer:hover, .pane-resizer.active { background: var(--accent); }
     .code-pane {
-      width: 480px; min-width: 280px; max-width: 75vw; flex-shrink: 0;
+      width: 50vw; min-width: 320px; max-width: 78vw; flex-shrink: 0;
       background: #1e1e1e; color: #d4d4d4; border-left: 1px solid var(--chrome-border);
       display: none; flex-direction: column; overflow: hidden;
     }
@@ -502,18 +505,35 @@
       padding: 6px 10px; background: #252526; border-bottom: 1px solid #333; font-size: 11.5px;
     }
     .code-pane-path { color: #9ca3af; font-family: ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .code-pane-find {
+      display: none; align-items: center; gap: 6px; padding: 6px 10px;
+      background: #252526; border-bottom: 1px solid #333; font-size: 11.5px;
+    }
+    .code-pane-find.open { display: flex; }
+    .code-pane-find input {
+      flex: 1; background: #3c3c3c; color: #f3f4f6; border: 1px solid #52525b; border-radius: 4px;
+      padding: 4px 8px; font-size: 12px; font-family: ui-monospace, monospace; outline: none;
+    }
+    .code-pane-find input:focus { border-color: var(--accent); }
+    .code-pane-find .find-count { color: #9ca3af; font-family: ui-monospace, monospace; font-size: 11px; min-width: 48px; text-align: right; }
+    .code-pane-find button {
+      background: #2d2d2d; color: #e5e7eb; border: 1px solid #444; padding: 3px 8px; font-size: 11px; border-radius: 4px;
+    }
+    .code-pane-find button:hover { background: #3f3f46; }
     .code-pane-editor-wrap { flex: 1; display: flex; overflow: hidden; position: relative; }
     .code-pane-gutter {
-      width: 46px; background: #1e1e1e; color: #6e7681; border-right: 1px solid #30363d;
-      padding: 10px 8px 10px 0; text-align: right; overflow: hidden; user-select: none;
-      font-family: "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
-      font-size: 12px; line-height: 1.55; white-space: pre; flex-shrink: 0;
+      width: 50px; background: #1e1e1e; color: #6e7681; border-right: 1px solid #30363d;
+      padding: 10px 8px 28px 0; text-align: right; overflow: hidden; user-select: none;
+      font-family: Consolas, "Courier New", ui-monospace, monospace;
+      font-size: 12.5px; line-height: 20px; white-space: pre; flex-shrink: 0; box-sizing: border-box;
     }
     .code-hl-stack { flex: 1; position: relative; overflow: hidden; background: #1e1e1e; }
     .code-hl-pre, .code-pane-ta {
-      position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 10px 12px;
-      font-family: "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
-      font-size: 12px; line-height: 1.55; tab-size: 4; white-space: pre; border: none; outline: none;
+      position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 10px 12px 28px 12px;
+      font-family: Consolas, "Courier New", ui-monospace, monospace;
+      font-size: 12.5px; line-height: 20px; tab-size: 4; white-space: pre; border: none; outline: none;
+      font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0;
+      letter-spacing: 0; word-spacing: 0; box-sizing: border-box;
     }
     .code-hl-pre {
       color: #d4d4d4; pointer-events: none; overflow: hidden; z-index: 1;
@@ -523,6 +543,28 @@
       resize: none; overflow: auto; z-index: 2;
     }
     .code-pane-ta::selection { background: rgba(56, 189, 248, 0.28); color: transparent; }
+    /* VS Code-style dark scrollbars for side editor, inline editors, and code blocks */
+    .code-pane-ta::-webkit-scrollbar,
+    .exp-editor::-webkit-scrollbar,
+    .exp-code::-webkit-scrollbar,
+    .code-pane-tabs::-webkit-scrollbar { width: 10px; height: 10px; }
+    .code-pane-ta::-webkit-scrollbar-track,
+    .exp-editor::-webkit-scrollbar-track,
+    .exp-code::-webkit-scrollbar-track,
+    .code-pane-tabs::-webkit-scrollbar-track { background: #1e1e1e; }
+    .code-pane-ta::-webkit-scrollbar-thumb,
+    .exp-editor::-webkit-scrollbar-thumb,
+    .exp-code::-webkit-scrollbar-thumb,
+    .code-pane-tabs::-webkit-scrollbar-thumb {
+      background: rgba(121, 121, 121, 0.42); border-radius: 0;
+    }
+    .code-pane-ta::-webkit-scrollbar-thumb:hover,
+    .exp-editor::-webkit-scrollbar-thumb:hover,
+    .exp-code::-webkit-scrollbar-thumb:hover,
+    .code-pane-tabs::-webkit-scrollbar-thumb:hover { background: rgba(121, 121, 121, 0.72); }
+    .code-pane-ta::-webkit-scrollbar-corner,
+    .exp-editor::-webkit-scrollbar-corner,
+    .exp-code::-webkit-scrollbar-corner { background: #1e1e1e; }
 
     /* Right Live Web Snake Sandbox Pane */
     .play-pane {
@@ -614,9 +656,17 @@
       <div class="code-pane-bar">
         <span class="code-pane-path" id="editorPathLabel"></span>
         <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button id="btnEditorFind" style="padding:4px 8px;font-size:11px;background:#2d2d2d;color:#e5e7eb;border-color:#444;" title="Search in file (Ctrl+F)">Find</button>
           <button id="btnEditorSave" class="primary" style="padding:4px 10px;font-size:11px;">Save File (Ctrl+S)</button>
           <button id="btnEditorClose" style="padding:4px 8px;font-size:11px;background:#2d2d2d;color:#e5e7eb;border-color:#444;">Close</button>
         </div>
+      </div>
+      <div class="code-pane-find" id="editorFindBar">
+        <input id="editorFindInput" type="text" placeholder="Find in file... (Enter: next, Shift+Enter: prev, Esc: close)" />
+        <span class="find-count" id="editorFindCount">0 / 0</span>
+        <button id="btnEditorFindPrev" title="Previous match (Shift+Enter)">Prev</button>
+        <button id="btnEditorFindNext" title="Next match (Enter)">Next</button>
+        <button id="btnEditorFindClose" title="Close find bar (Esc)">x</button>
       </div>
       <div class="code-pane-editor-wrap">
         <div class="code-pane-gutter" id="editorGutter"></div>

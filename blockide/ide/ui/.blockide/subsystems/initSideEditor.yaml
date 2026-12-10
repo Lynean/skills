@@ -1,7 +1,13 @@
 subsystem: initSideEditor
-loc: "side_editor.js:L188-L228"
+loc: "side_editor.js:L188-L295"
 desc: "Wires the resizable vertical splitter, Ctrl+S save shortcut, and textarea input/scroll listeners for the side editor pane."
 blocks:
+  renderSideEditorTabs:
+    loc: "side_editor.js:L62-L84"
+    subsystem: subsystems/renderSideEditorTabs.yaml
+    group: "Side Editor | Tabs"
+    triggers: [el · click]
+    desc: "Renders the multi-file tab strip inside the right-side editor pane with dirty indicators (*) and close buttons."
   syncEditorGutter:
     loc: "side_editor.js:L10-L24"
     group: "Side Editor | View"
@@ -12,10 +18,17 @@ blocks:
     group: "Side Editor | IO"
     triggers: [async await]
     desc: Saves the active side-editor file to local disk via /api/write-file and triggers an immediate diagram refresh.
+  renderMinimap:
+    loc: "layout.js:L274-L323"
+    group: "Layout | Minimap"
+    desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
 global_state:
   uiState:
     writes:
+      - "renderSideEditorTabs: write uiState"
       - "saveSideEditorFile: write uiState"
     reads:
+      - "renderSideEditorTabs: read uiState"
       - "syncEditorGutter: read uiState"
       - "saveSideEditorFile: read uiState"
+      - "renderMinimap: read uiState"

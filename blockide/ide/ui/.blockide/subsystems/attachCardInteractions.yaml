@@ -3,26 +3,30 @@ loc: "renderer.js:L65-L124"
 desc: "Attaches pointer drag-to-move, click-to-expand in-place, and hover-focus handlers to a block card."
 blocks:
   reflowBlockPositions:
-    loc: "layout.js:L127-L239"
+    loc: "layout.js:L154-L266"
     group: "Layout | Reflow"
     desc: "Measures actual expanded/compact block dimensions, dynamically spaces columns and rows so expanding multiple blocks pushes neighbors apart cleanly, and positions the bottom Global State bus row."
   drawSignalWires:
-    loc: "renderer.js:L444-L882"
+    loc: "renderer.js:L452-L890"
     subsystem: subsystems/drawSignalWires.yaml
     group: "Renderer | Wires"
     triggers: [pop · click, chip · click]
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
     cells:
-      - "1 [L481-L636]: Drawing non-overlapping dashed @group containers"
-      - "2 [L637-L680]: Routing Left Environment Input Rail"
-      - "3 [L682-L718]: Routing Forward and Bypass Signal Wires"
-      - "4 [L720-L758]: Routing Feedback and Right Output Rails"
-      - "5 [L760-L845]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
-      - "6 [L847-L882]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+      - "1 [L489-L644]: Drawing non-overlapping dashed @group containers"
+      - "2 [L645-L688]: Routing Left Environment Input Rail"
+      - "3 [L690-L726]: Routing Forward and Bypass Signal Wires"
+      - "4 [L728-L766]: Routing Feedback and Right Output Rails"
+      - "5 [L768-L853]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
+      - "6 [L855-L890]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
   saveNodeOffsets:
     loc: "state.js:L115-L130"
     group: "State | Persistence"
     desc: "Persists manual dragged block offsets (dx, dy) to localStorage for the current graph scope."
+  setHoverFocus:
+    loc: "renderer.js:L11-L56"
+    group: "Renderer | Interactions"
+    desc: "Highlights a hovered block along with its directly connected wires, pins, and neighbor blocks while dimming unrelated elements."
 wires:
   - "reflowBlockPositions --(boxes → boxes)--> drawSignalWires"
 global_state:
@@ -30,7 +34,9 @@ global_state:
     writes:
       - "reflowBlockPositions: write uiState"
       - "drawSignalWires: write uiState"
+      - "setHoverFocus: write uiState"
     reads:
       - "reflowBlockPositions: read uiState"
       - "drawSignalWires: read uiState"
       - "saveNodeOffsets: read uiState"
+      - "setHoverFocus: read uiState"

@@ -37,7 +37,7 @@ function scrollSideEditorToBlock(editorTextarea, editorGutter, startLine, endLin
   for (let i = 0; i < Math.min(startLine - 1, lines.length); i++) startOffset += lines[i].length + 1;
   let endOffset = startOffset;
   for (let i = startLine - 1; i < Math.min(endLine || startLine, lines.length); i++) endOffset += lines[i].length + 1;
-  const targetScroll = Math.max(0, (startLine - 4) * 18.6);
+  const targetScroll = Math.max(0, (startLine - 4) * 20);
   editorTextarea.focus({ preventScroll: true });
   editorTextarea.setSelectionRange(startOffset, Math.min(text.length, endOffset), "backward");
   editorTextarea.scrollTop = targetScroll;
@@ -205,8 +205,75 @@ function initSideEditor(uiState) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
       saveSideEditorFile(uiState);
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      openFindBar();
     }
   });
+
+  // In-file Find bar (Ctrl+F / Next / Prev / Esc)
+  const findBar = document.getElementById("editorFindBar");
+  const findInput = document.getElementById("editorFindInput");
+  const findCount = document.getElementById("editorFindCount");
+  let findMatches = [];
+  let findIdx = -1;
+
+  const computeMatches = () => {
+    const q = (findInput ? findInput.value : "").toLowerCase();
+    findMatches = [];
+    if (q) {
+      const hay = ta.value.toLowerCase();
+      let pos = 0;
+      while ((pos = hay.indexOf(q, pos)) !== -1) {
+        findMatches.push({ start: pos, end: pos + q.length });
+        pos += Math.max(1, q.length);
+      }
+    }
+    if (findCount) findCount.textContent = findMatches.length ? `${Math.max(1, findIdx + 1)} / ${findMatches.length}` : "0 / 0";
+  };
+
+  const jumpToMatch = (dir = 1) => {
+    computeMatches();
+    if (!findMatches.length) return;
+    findIdx = (findIdx + dir + findMatches.length) % findMatches.length;
+    const m = findMatches[findIdx];
+    const lineNum = ta.value.slice(0, m.start).split("\n").length;
+    const targetScroll = Math.max(0, (lineNum - 5) * 20);
+    ta.focus({ preventScroll: true });
+    ta.setSelectionRange(m.start, m.end);
+    ta.scrollTop = targetScroll;
+    gutter.scrollTop = targetScroll;
+    const pre = document.getElementById("editorHighlightPre");
+    if (pre) { pre.scrollTop = targetScroll; pre.scrollLeft = ta.scrollLeft; }
+    if (findCount) findCount.textContent = `${findIdx + 1} / ${findMatches.length}`;
+  };
+
+  const openFindBar = () => {
+    if (!findBar || !findInput) return;
+    findBar.classList.add("open");
+    const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    if (sel && !sel.includes("\n") && sel.length <= 60) findInput.value = sel;
+    findIdx = -1;
+    computeMatches();
+    findInput.focus();
+    findInput.select();
+  };
+
+  const btnFind = document.getElementById("btnEditorFind");
+  if (btnFind) btnFind.addEventListener("click", openFindBar);
+  if (findInput) {
+    findInput.addEventListener("input", () => { findIdx = -1; computeMatches(); });
+    findInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); jumpToMatch(e.shiftKey ? -1 : 1); }
+      else if (e.key === "Escape") { findBar.classList.remove("open"); ta.focus(); }
+    });
+  }
+  const btnPrev = document.getElementById("btnEditorFindPrev");
+  const btnNext = document.getElementById("btnEditorFindNext");
+  const btnFindClose = document.getElementById("btnEditorFindClose");
+  if (btnPrev) btnPrev.addEventListener("click", () => jumpToMatch(-1));
+  if (btnNext) btnNext.addEventListener("click", () => jumpToMatch(1));
+  if (btnFindClose) btnFindClose.addEventListener("click", () => { findBar.classList.remove("open"); ta.focus(); });
   document.getElementById("btnEditorSave").addEventListener("click", () => saveSideEditorFile(uiState));
   document.getElementById("btnEditorClose").addEventListener("click", () => {
     pane.classList.remove("visible");

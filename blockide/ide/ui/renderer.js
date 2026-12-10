@@ -675,7 +675,7 @@ function drawSignalWires(uiState, boxes) {
   let wireCount = 0;
   // @cell Routing Left Environment Input Rail
   const ENV_RAIL_X = 24;
-  let envSkipLane = 0;
+  let lastEnvClearY = 0;
   bundledEnv.forEach((env, idx) => {
     const b = boxes[env.to];
     if (!b) return;
@@ -697,9 +697,11 @@ function drawSignalWires(uiState, boxes) {
       d = `M ${lineStartX} ${py} L ${b.x - 2} ${py}`;
     } else {
       const earlierBoxes = nodes.map((n) => boxes[n.id]).filter((bx) => bx.col < b.col);
-      const clearY = Math.max(py, ...earlierBoxes.map((bx) => bx.y + bx.h)) + 26 + envSkipLane * 22;
-      envSkipLane++;
+      const baseClearY = Math.max(py, ...earlierBoxes.map((bx) => bx.y + bx.h)) + 34;
+      const clearY = lastEnvClearY > 0 ? Math.max(baseClearY, lastEnvClearY + 32) : baseClearY;
+      lastEnvClearY = clearY;
       startY = clearY;
+      maxY = Math.max(maxY, clearY + 60);
       const turnX = Math.max((colRight[b.col - 1] || b.x - 60) + 22, b.x - 44);
       d = `M ${ENV_RAIL_X} ${clearY} L ${turnX} ${clearY} L ${turnX} ${py} L ${b.x - 2} ${py}`;
     }
@@ -762,6 +764,7 @@ function drawSignalWires(uiState, boxes) {
     const a = boxes[e.from], b = boxes[e.to];
     if (!a || !b) return;
     const railY = bottomBase + idx * 40;
+    maxY = Math.max(maxY, railY + 60);
     const sx = a.x + a.w * 0.72, sy = a.y + a.h;
     const tx = b.x + b.w * 0.28, ty = b.y + b.h + 2;
     const d = `M ${sx} ${sy} L ${sx} ${railY} L ${tx} ${railY} L ${tx} ${ty}`;
@@ -786,8 +789,9 @@ function drawSignalWires(uiState, boxes) {
     if (blocking.length === 0) {
       d = `M ${sx} ${py} L ${OUT_RAIL_X} ${py}`;
     } else {
-      const clearY = Math.max(...blocking.map((bx) => bx.y + bx.h)) + 28 + outSkipLane * 22;
+      const clearY = Math.max(...blocking.map((bx) => bx.y + bx.h)) + 32 + outSkipLane * 30;
       outSkipLane++;
+      maxY = Math.max(maxY, clearY + 60);
       const turnX = Math.max(sx + 24, (colRight[b.col] || sx) + 24);
       d = `M ${sx} ${py} L ${turnX} ${py} L ${turnX} ${clearY} L ${OUT_RAIL_X} ${clearY}`;
     }
@@ -910,6 +914,11 @@ function drawSignalWires(uiState, boxes) {
     const lbl = e.sourceLabel ? `${e.label} (${e.sourceLabel})` : e.label;
     placePinGroup(tx, b.y - 6, [{ text: lbl, lookup: e.sourceLabel || e.label }], "enable", "pin-top", `en_${idx}`, e.from, e.to, false);
   });
+
+  stage.style.width = `${maxX}px`;
+  stage.style.height = `${maxY}px`;
+  svg.setAttribute("width", maxX);
+  svg.setAttribute("height", maxY);
 
   if (uiState.hoveredNodeId && uiState.nodeElements[uiState.hoveredNodeId]) {
     setHoverFocus(uiState, uiState.hoveredNodeId);

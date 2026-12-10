@@ -2464,6 +2464,15 @@ def export_skeleton_tree(
         ]
         if fn_m.get("desc"):
             slines.append(f"desc: {_yaml_scalar(fn_m['desc'])}")
+        if fn_m.get("constants"):
+            sc_items = [f"{c['name']}={c['value']}" for c in fn_m["constants"]]
+            slines.append(f"constants: [{', '.join(_yaml_scalar(x) for x in sc_items)}]")
+        own_cells = _extract_code_cells(fn_m.get("code", ""), fn_m.get("startLine", 1))
+        if own_cells:
+            slines.append("cells:")
+            for cell in own_cells:
+                c_lbl = f"{cell['index']} [L{cell['startLine']}-L{cell['endLine']}]: {cell['desc']}"
+                slines.append(f"  - {_yaml_scalar(c_lbl)}")
 
         slines.append("blocks:")
         seen_blocks: set[str] = set()

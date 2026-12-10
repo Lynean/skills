@@ -98,28 +98,26 @@ function splitPinPair(rawSig) {
 // @out safeY: number - Collision-free Y coordinate
 // @group Layout | Pins
 function findFreePinY(x, y, estW, alignCls, placedPins, blockBounds) {
-  const h = 20;
+  const h = 18;
   const overlap = (a, b) => !(a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2);
   const makeRect = (cx, cy) => {
     let x1 = cx - estW / 2;
     let y1 = cy - h / 2;
-    if (alignCls === "pin-out") { x1 = cx; y1 = cy - h * 1.15; }
-    else if (alignCls === "pin-in") { x1 = cx - estW; y1 = cy - h * 1.15; }
-    else if (alignCls === "pin-top") { x1 = cx - estW / 2; y1 = cy - h * 1.2; }
+    if (alignCls === "pin-out") { x1 = cx; y1 = cy - h - 2; }
+    else if (alignCls === "pin-in") { x1 = cx - estW; y1 = cy - h - 2; }
+    else if (alignCls === "pin-top") { x1 = cx - estW / 2; y1 = cy - h - 3; }
     else if (alignCls === "pin-bot") { x1 = cx - estW / 2; y1 = cy + 3; }
-    return { x1: x1 - 3, y1: y1 - 2, x2: x1 + estW + 3, y2: y1 + h + 2 };
+    return { x1: x1 - 3, y1: y1 - 1, x2: x1 + estW + 3, y2: y1 + h + 1 };
   };
 
   const offsets = [];
   if (alignCls === "pin-top") {
-    for (let k = 0; k < 40; k++) offsets.push(-k * 26);
+    for (let k = 0; k < 24; k++) offsets.push(-k * 24);
   } else if (alignCls === "pin-bot") {
-    for (let k = 0; k < 20; k++) offsets.push(k * 26);
+    for (let k = 0; k < 12; k++) offsets.push(k * 24);
   } else {
-    offsets.push(0);
-    for (let k = 1; k <= 16; k++) {
-      offsets.push(-k * 26, k * 26);
-    }
+    // Keep horizontal wire labels tightly anchored to their own wire (above first, then just below)
+    offsets.push(0, 20, -22, 42, -44);
   }
   for (const dy of offsets) {
     const cy = Math.max(22, y + dy);

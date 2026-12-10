@@ -724,6 +724,12 @@ def _extract_brace_args(raw_args: list[str], callee_params: list[str] | None = N
         pname = _clean_param_name(callee_params[idx]) if idx < len(callee_params) else f"arg{idx}"
         if not a or a in ("null", "NULL", "Math.random", "onTrace"):
             continue
+        if a == "{" or (a.startswith("{") and not a.endswith("}")):
+            out.append(("__const__", "{...}", pname))
+            continue
+        if a == "[" or (a.startswith("[") and not a.endswith("]")):
+            out.append(("__const__", "[...]", pname))
+            continue
         if re.match(r"^(?:0x[0-9a-fA-F]+u?|\d+|true|false|\".*\")$", a):
             out.append(("__const__", a, pname))
             continue

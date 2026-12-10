@@ -317,6 +317,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     py_globals[node.target.id] = val_src
             elif isinstance(node, ast.ClassDef):
                 cls_name = node.name
+                cls_meta = _extract_leading_meta(lines, node.lineno, "python")
                 class_attrs[cls_name] = {}
                 for item in node.body:
                     if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
@@ -347,9 +348,44 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                                         ast.unparse(st.annotation) if hasattr(ast, "unparse") else ""
                                     )
                                     class_attrs[cls_name][st.target.attr] = val_s
+                            # Also register ClassName as a callable constructor block (inheriting class-level @desc/@group/@color)
+                            init_meta = _extract_leading_meta(lines, item.lineno, "python")
+                            merged_meta = {**cls_meta}
+                            for mk in ("desc", "group", "color"):
+                                if init_meta.get(mk):
+                                    merged_meta[mk] = init_meta[mk]
+                            if init_meta.get("ioDocs"):
+                                merged_meta["ioDocs"] = {**cls_meta.get("ioDocs", {}), **init_meta["ioDocs"]}
+                            if not merged_meta["outs"]:
+                                merged_meta["outs"] = [cls_name]
+                            end_ln = getattr(item, "end_lineno", item.lineno)
+                            code_str = "\n".join(lines[item.lineno - 1 : end_ln])
+                            m_start = min(cls_meta["metaStartLine"], init_meta["metaStartLine"]) if cls_meta.get("desc") else init_meta["metaStartLine"]
+                            full_str = "\n".join(lines[m_start - 1 : end_ln])
+                            funcs[cls_name] = {
+                                "id": cls_name,
+                                "title": cls_name,
+                                "file": f["name"],
+                                "filePath": f.get("path", ""),
+                                "startLine": item.lineno,
+                                "endLine": end_ln,
+                                "params": [a.arg for a in item.args.args if a.arg != "self"],
+                                "code": code_str,
+                                "editableSource": full_str,
+                                "className": cls_name,
+                                "isSynthetic": not bool(merged_meta.get("desc")),
+                                **merged_meta,
+                            }
+                            ast_nodes[cls_name] = item
+                            py_bodies[cls_name] = code_str
+                            class_methods[cls_name] = cls_name
                         else:
                             qname = f"{cls_name}.{item.name}"
                             meta = _extract_leading_meta(lines, item.lineno, "python")
+                            if not meta["group"] and cls_meta.get("group"):
+                                meta["group"] = cls_meta["group"]
+                            if not meta["color"] and cls_meta.get("color"):
+                                meta["color"] = cls_meta["color"]
                             if not meta["outs"]:
                                 meta["outs"] = _py_infer_returns(item)
                             end_ln = getattr(item, "end_lineno", item.lineno)
@@ -476,6 +512,14 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                         return qmethod, funcs[qmethod]["params"]
                     init_expr = class_attrs.get(cur_cls, {}).get(attr, "")
                     if init_expr:
+                        # First check if `self.<attr>` is an instance of a local class defined in this project (e.g. `self.encoder = BitConvEncoder(...)`)
+                        m_local = re.match(r"^([A-Za-z_]\w*)\s*\(", init_expr)
+                        if m_local:
+                            local_fwd = f"{m_local.group(1)}.forward"
+                            if local_fwd in known and local_fwd != fname:
+                                return local_fwd, funcs[local_fwd]["params"]
+                            if m_local.group(1) in known and m_local.group(1) != fname:
+                                return m_local.group(1), funcs[m_local.group(1)]["params"]
                         m_cls = re.match(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)", init_expr)
                         pkg_alias = m_cls.group(1) if m_cls else "self"
                         short_type = m_cls.group(2) if m_cls else "Layer"
@@ -601,6 +645,19 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                         iter_outs = [st.target.id] if isinstance(st.target, ast.Name) else []
                         _record_py_call(st.iter, iter_outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
                     else:
+                        # Handle `for block in self.blocks:` where `self.blocks = nn.ModuleList([TransformerBlock(...) for ...])`
+                        if (
+                            cur_cls
+                            and isinstance(st.target, ast.Name)
+                            and isinstance(st.iter, ast.Attribute)
+                            and isinstance(st.iter.value, ast.Name)
+                            and st.iter.value.id == "self"
+                        ):
+                            init_e = class_attrs.get(cur_cls, {}).get(st.iter.attr, "")
+                            for cname_cand in class_attrs:
+                                if re.search(rf"\b{re.escape(cname_cand)}\s*\(", init_e):
+                                    param_types[st.target.id] = cname_cand
+                                    break
                         it_root, it_lbl = _extract_rhs_source(st.iter)
                         if it_root:
                             if isinstance(st.target, ast.Name) and st.target.id != it_root:
@@ -649,11 +706,20 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     for t in targets:
                         if isinstance(t, ast.Name):
                             outs.append(t.id)
+                        elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                            outs.append(t.attr)
                         elif isinstance(t, (ast.Tuple, ast.List)):
                             outs.extend(e.id for e in t.elts if isinstance(e, ast.Name))
                     recorded = False
                     if isinstance(st.value, ast.Call):
                         recorded = _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err)
+                    if not recorded:
+                        # Catch known calls wrapped inside container expressions (e.g. `nn.ModuleList([TransformerBlock(...) for ...])`)
+                        for sub_c in ast.walk(st.value):
+                            if isinstance(sub_c, ast.Call) and sub_c is not st.value:
+                                if _record_py_call(sub_c, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err):
+                                    recorded = True
+                                    break
                     if not recorded and outs:
                         # Track dict/attr/name unpacking (e.g. `train_bits = dataset_bundle["train_bits"]`)
                         src_root, src_lbl = _extract_rhs_source(st.value)

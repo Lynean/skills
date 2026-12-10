@@ -33,7 +33,7 @@ This skill retrofits an **existing codebase** so it can be:
    - `@trigger <target> · <event>` (if event/timer/interrupt-driven)
    - `@example func(a, b) => expected` and `@note <caveat>` where pure/testable
 2. **Inline `@cell` & `@if` Comments Inside Function Bodies:**
-   - For long functions (>40 lines), insert `// @cell <step description>` (or `# @cell ...`) comment lines to split the block into collapsible logical cells **without changing any surrounding code**.
+   - Inside long functions or functions with inline logic stages (validation, `fetch()` / API calls, DOM updates before helper calls), insert `// @cell <step description>` (or `# @cell ...`) comment lines. Pure-inline `@cell` sections are **automatically promoted into wired blocks on the canvas** without modifying any executable code, and also split the block's expanded code into collapsible cells.
    - Above long, combined, or vague `if (...)` statements, optionally insert `// @if <natural condition>` so purple Enable wires display a clear natural-language condition without truncation.
 3. **Do NOT Touch Executable Code:**
    - Do not rename variables, do not extract helper functions, do not move lines, and do not reformat logic.
@@ -50,11 +50,11 @@ This writes:
 - `<project_folder>/.blockide/subsystems/<name>.yaml` — per-subsystem blocks, `@cell` line ranges, dataflow wires, purple Enable gates, and Global State reads/writes.
 
 ### Step 4 — Verify Coverage & Run Tests (Mandatory)
-1. **100% Coverage Gate:** Run the deterministic coverage checker and loop until it exits `0` (**100% of functions annotated**):
+1. **100% Coverage + Non-Empty Graph Gate:** Run the deterministic coverage checker on **every** project folder (for multi-project `.blockide.json` repos, run it on each project subfolder, e.g. `public/` and `functions/`) and loop until every target exits `0` (**100% of functions annotated AND `graphCount > 0`**):
    ```bash
    python ide/analyzer.py <project_folder> --check-coverage --write-skeleton
    ```
-   Do **not** finish while `--check-coverage` reports any missing functions.
+   Do **not** finish while `--check-coverage` reports any missing functions, `0 dataflow graphs`, or an `@entry` with no graph. Confirm `.blockide/index.yaml` lists all subsystems (and any `standalone_blocks:`).
 2. **Diff Check (Comment-Only Guarantee):** Confirm via `git diff` that **only comment lines** (and `.blockide/` / optional `.blockide.json`) were added — zero executable code lines modified.
 3. **Test Verification:** Re-run the project's existing test suite (and `spec_runner.py` / **Run & Verify** in the IDE for any `@example` cases) and confirm **100% pass**.
 

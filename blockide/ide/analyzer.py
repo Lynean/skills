@@ -745,6 +745,40 @@ def _js_body_mutates_param(body: str, param_name: str) -> bool:
     )
 
 
+def _find_inline_known_calls(line: str, known: set[str], self_fn: str) -> list[tuple[str, str]]:
+    """Finds all calls to known functions on a line, properly balancing nested parentheses
+    (e.g. `toBase64Url(new TextEncoder().encode(...))` or `arr.forEach(id => fillSelect(id, ...))`).
+    """
+    found: list[tuple[str, str]] = []
+    for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", line):
+        callee = m.group(1)
+        if callee not in known or callee == self_fn:
+            continue
+        start_args = m.end()
+        depth = 1
+        i = start_args
+        in_str = None
+        while i < len(line) and depth > 0:
+            ch = line[i]
+            if in_str:
+                if ch == "\\" and i + 1 < len(line):
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            else:
+                if ch in ('"', "'", "`"):
+                    in_str = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            i += 1
+        arg_str = line[start_args : i - 1] if depth == 0 else line[start_args:]
+        found.append((callee, arg_str))
+    return found
+
+
 def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[str, Any] | None = None) -> dict[str, Any]:
     funcs: dict[str, dict[str, Any]] = {}
     bodies: dict[str, str] = {}
@@ -1094,22 +1128,21 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
                 continue
 
-            # Fallback: catch inline/nested calls to known functions (e.g. `"Set-Cookie": buildSessionCookie(token, req)` or `JSON.stringify(strip(x))`)
-            for mi in re.finditer(r"\b([A-Za-z_]\w*)\s*\(([^()]*)\)", line):
-                callee = mi.group(1)
-                if callee in known and callee != fname:
-                    if current_cell is not None:
-                        current_cell["had_call"] = True
-                    raw_args = _split_args(mi.group(2))
-                    args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
-                    calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
+            # Fallback: catch inline/nested calls to known functions with balanced parentheses
+            for callee, arg_str in _find_inline_known_calls(line, known, fname):
+                if current_cell is not None:
+                    current_cell["had_call"] = True
+                raw_args = _split_args(arg_str)
+                args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
+                calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
 
         _flush_inline_cell()
 
-        is_top_main = fname in ("main", "app_main") or funcs[fname].get("entry")
+        is_endpoint = bool(re.search(r"(?:^|_)(?:onRequest(?:Get|Post|Put|Delete|Patch)?|GET|POST|PUT|DELETE|PATCH|handler)$", fname))
+        is_top_main = fname in ("main", "app_main", "DOMContentLoaded", "load") or funcs[fname].get("entry") or is_endpoint
         if len(calls) >= 2 or (len(calls) == 1 and is_top_main):
             g = _build_graph_from_calls(fname, calls, funcs, lang=lang, bodies=bodies, all_src=all_src, lang_pack=lang_pack)
-            if len(g["edges"]) >= 1 or is_top_main:
+            if len(g["edges"]) >= 1 or is_top_main or len(g["nodes"]) >= 2:
                 graphs[fname] = g
 
     # Collect read-only constants (#define, top-level const UPPER_CASE) for C/C++/JS/TS/Rust/Go and attach inside expanded blocks
@@ -1808,6 +1841,22 @@ def export_skeleton_tree(
         if child_subs:
             idx_lines.append(f"    children: [{', '.join(_yaml_scalar(c) for c in child_subs)}]")
         idx_lines.append(f"    file: subsystems/{gid}.yaml")
+
+    # List any standalone leaf functions not already inside a subsystem graph so 100% of functions are indexed
+    in_any_graph = set(graphs.keys()) | {n["fn"] for g in graphs.values() for n in g.get("nodes", [])}
+    standalone = [
+        (fid, m) for fid, m in funcs.items()
+        if fid not in in_any_graph and not m.get("isLibrary") and not m.get("isSynthetic")
+    ]
+    if standalone:
+        idx_lines.append("standalone_blocks:")
+        for fid, m in standalone:
+            idx_lines.append(f"  {fid}:")
+            idx_lines.append(f"    loc: {_yaml_scalar(_rel_loc(m, base_dir))}")
+            if m.get("group"):
+                idx_lines.append(f"    group: {_yaml_scalar(m['group'])}")
+            if m.get("desc"):
+                idx_lines.append(f"    desc: {_yaml_scalar(m['desc'])}")
 
     rich_schemas = {k: v for k, v in schemas.items() if v.get("fields") and any(f.get("name") for f in v["fields"])}
     if rich_schemas:

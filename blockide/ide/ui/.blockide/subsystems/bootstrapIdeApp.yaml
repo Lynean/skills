@@ -17,7 +17,7 @@ blocks:
     triggers: [Ctrl+S / drag splitter]
     desc: "Wires the resizable vertical splitter, Ctrl+S save shortcut, and textarea input/scroll listeners for the side editor pane."
   initWorkspaceControls:
-    loc: "workspace.js:L184-L533"
+    loc: "workspace.js:L190-L610"
     subsystem: subsystems/initWorkspaceControls.yaml
     group: "Workspace | Controls"
     triggers: [DOMContentLoaded / Ctrl+K / wheel]

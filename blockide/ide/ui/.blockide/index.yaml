@@ -56,14 +56,14 @@ subsystems:
     children: [activateWorkspaceTab, renderGraphPipeline]
     file: subsystems/refreshActiveGraphFromDisk.yaml
   selectBuiltInProject:
-    loc: "workspace.js:L155-L175"
+    loc: "workspace.js:L162-L181"
     desc: Selects one of the built-in example projects from the Choose Project overlay or top-bar dropdown.
     children: [renderGraphPipeline]
     file: subsystems/selectBuiltInProject.yaml
   initWorkspaceControls:
-    loc: "workspace.js:L184-L533"
+    loc: "workspace.js:L190-L610"
     desc: "Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox."
-    children: [drawSignalWires, renderGraphPipeline]
+    children: [drawSignalWires, activateWorkspaceTab, renderGraphPipeline]
     file: subsystems/initWorkspaceControls.yaml
 schemas:
   candRect:

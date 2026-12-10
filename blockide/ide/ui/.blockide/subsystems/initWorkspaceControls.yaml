@@ -1,5 +1,5 @@
 subsystem: initWorkspaceControls
-loc: "workspace.js:L184-L533"
+loc: "workspace.js:L190-L610"
 desc: "Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox."
 blocks:
   renderMinimap:
@@ -23,6 +23,11 @@ blocks:
       - "4 [L690-L728]: Routing Feedback and Right Output Rails"
       - "5 [L730-L815]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
       - "6 [L817-L852]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+  activateWorkspaceTab:
+    loc: "workspace.js:L63-L76"
+    subsystem: subsystems/activateWorkspaceTab.yaml
+    group: "Workspace | Tabs"
+    desc: Activates a specific workspace tab and renders its entry dataflow graph on the single canvas.
   renderBreadcrumbs:
     loc: "workspace.js:L8-L33"
     group: "Workspace | Navigation"
@@ -50,6 +55,7 @@ global_state:
     writes:
       - "reflowBlockPositions: write uiState"
       - "drawSignalWires: write uiState"
+      - "activateWorkspaceTab: write uiState"
       - "renderBreadcrumbs: write uiState"
       - "renderGraphPipeline: write uiState"
       - "setHoverFocus: write uiState"
@@ -57,6 +63,7 @@ global_state:
       - "renderMinimap: read uiState"
       - "reflowBlockPositions: read uiState"
       - "drawSignalWires: read uiState"
+      - "activateWorkspaceTab: read uiState"
       - "renderBreadcrumbs: read uiState"
       - "renderGraphPipeline: read uiState"
       - "setHoverFocus: read uiState"

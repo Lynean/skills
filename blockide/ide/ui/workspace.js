@@ -133,8 +133,15 @@ async function openLocalDiskPath(uiState, pathStr) {
   uiState.currentLocalPaths = data.paths;
   uiState.currentWorkspaceTabs = data.tabs || [{ id: data.label, name: data.label, lang: data.lang, fileCount: data.fileCount, entry: data.analysis.entry, analysis: data.analysis }];
   uiState.activeTabIdx = 0;
-  document.getElementById("projectSelect").value = "";
-  document.getElementById("chooserOverlay").classList.add("hidden");
+  const selEl = document.getElementById("projectSelect");
+  let localOpt = selEl.querySelector('option[value="__active_local__"]');
+  if (!localOpt) {
+    localOpt = document.createElement("option");
+    localOpt.value = "__active_local__";
+    selEl.insertBefore(localOpt, selEl.querySelector('option[value="__browse_local__"]'));
+  }
+  localOpt.textContent = `${data.label || "Local Folder"} (Local)`;
+  selEl.value = "__active_local__";
   document.getElementById("playPane").classList.remove("visible");
   document.getElementById("btnTogglePlay").style.display = "none";
   document.getElementById("btnReloadDisk").style.display = "inline-block";
@@ -164,7 +171,6 @@ function selectBuiltInProject(uiState, pid) {
   uiState.lastTracedFns = [];
   uiState.blockVerifyResults = {};
   document.getElementById("projectSelect").value = pid;
-  document.getElementById("chooserOverlay").classList.add("hidden");
   document.getElementById("testBanner").className = "test-banner";
   document.getElementById("playPane").classList.remove("visible");
   document.getElementById("btnReloadDisk").style.display = "none";
@@ -303,23 +309,98 @@ async function initWorkspaceControls(uiState) {
   document.getElementById("btnBrowseGo").addEventListener("click", () => loadBrowseDir(browseDirInput.value));
   browseDirInput.addEventListener("keydown", (e) => { if (e.key === "Enter") loadBrowseDir(browseDirInput.value); });
   document.getElementById("btnBrowseOpenFolder").addEventListener("click", () => { browseModal.classList.remove("open"); openLocalDiskPath(uiState, uiState.browseCurDir); });
-  const browseNativeExplorer = async () => {
-    const res = await fetch("/api/pick-folder");
+  const nativeFolderInput = document.getElementById("nativeFolderInput");
+  const supportedExt = /\.(py|js|mjs|cjs|ts|c|h|cpp|hpp|ino|rs|go|java)$/i;
+  const ignoreDirSet = new Set(["node_modules", ".git", "__pycache__", "venv", ".venv", "dist", "build", ".idea", ".vscode"]);
+
+  const renderPickedFiles = async (rootFolder, filesPayload) => {
+    if (!filesPayload.length) {
+      alert("No supported source files (.py, .js, .ts, .c, .h, .rs, .go) found in that folder.");
+      return;
+    }
+    const res = await fetch("/api/analyze-files", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ files: filesPayload }),
+    });
     const data = await res.json();
-    if (data.cancelled) return;
-    if (!data.ok) { alert("Could not open folder: " + (data.error || "Unknown error")); return; }
-    uiState.currentLocalPaths = data.paths || [];
-    uiState.currentWorkspaceTabs = data.tabs || [];
-    document.getElementById("chooserOverlay").classList.add("hidden");
-    document.getElementById("btnReloadDisk").style.display = "inline-block";
+    if (!data.ok) { alert("Could not analyze folder: " + (data.error || "Unknown error")); return; }
+    uiState.currentLocalPaths = [];
+    uiState.currentWorkspaceTabs = [{
+      id: rootFolder,
+      name: rootFolder,
+      lang: data.lang,
+      fileCount: data.fileCount,
+      entry: data.analysis.entry,
+      analysis: data.analysis,
+    }];
+    document.getElementById("btnReloadDisk").style.display = "none";
     document.getElementById("btnTogglePlay").style.display = "none";
     document.getElementById("playPane").classList.remove("visible");
-    if (uiState.currentWorkspaceTabs.length) activateWorkspaceTab(uiState, 0);
+    const selEl = document.getElementById("projectSelect");
+    let localOpt = selEl.querySelector('option[value="__active_local__"]');
+    if (!localOpt) {
+      localOpt = document.createElement("option");
+      localOpt.value = "__active_local__";
+      selEl.insertBefore(localOpt, selEl.querySelector('option[value="__browse_local__"]'));
+    }
+    localOpt.textContent = `${rootFolder} (Local)`;
+    selEl.value = "__active_local__";
+    activateWorkspaceTab(uiState, 0);
   };
-  document.getElementById("btnChooserFolder").addEventListener("click", browseNativeExplorer);
-  document.getElementById("btnChooserFile").addEventListener("click", () => openLocalBrowser("Browse Local Source File"));
-  document.getElementById("btnOpenPathInput").addEventListener("click", () => openLocalDiskPath(uiState, document.getElementById("localPathInput").value));
-  document.getElementById("localPathInput").addEventListener("keydown", (e) => { if (e.key === "Enter") openLocalDiskPath(uiState, e.target.value); });
+
+  const openNativeFolderPicker = async () => {
+    // Prefer modern File System Access API ("Select Folder" dialog, no scary "Upload" prompt)
+    if (typeof window.showDirectoryPicker === "function") {
+      try {
+        const dirHandle = await window.showDirectoryPicker({ mode: "read" });
+        const filesPayload = [];
+        const walk = async (handle, prefix) => {
+          for await (const [name, entry] of handle.entries()) {
+            if (filesPayload.length >= 120) return;
+            if (entry.kind === "directory") {
+              if (!ignoreDirSet.has(name) && !name.startsWith(".")) {
+                await walk(entry, prefix ? `${prefix}/${name}` : name);
+              }
+            } else if (entry.kind === "file" && supportedExt.test(name)) {
+              const file = await entry.getFile();
+              filesPayload.push({
+                name,
+                path: prefix ? `${prefix}/${name}` : name,
+                content: await file.text(),
+              });
+            }
+          }
+        };
+        await walk(dirHandle, "");
+        await renderPickedFiles(dirHandle.name || "Local Folder", filesPayload);
+        return;
+      } catch (err) {
+        if (err && err.name === "AbortError") return; // User cancelled dialog
+      }
+    }
+    if (nativeFolderInput) {
+      nativeFolderInput.value = "";
+      nativeFolderInput.click();
+    } else {
+      openLocalBrowser("Browse Local Folder");
+    }
+  };
+
+  if (nativeFolderInput) {
+    nativeFolderInput.addEventListener("change", async () => {
+      const fileList = Array.from(nativeFolderInput.files || []);
+      if (!fileList.length) return;
+      const picked = fileList.filter((f) => supportedExt.test(f.name) && !/(^|\/)(node_modules|\.git|__pycache__|venv|\.venv|dist|build)\//i.test(f.webkitRelativePath || f.name));
+      const rootFolder = picked.length ? ((picked[0].webkitRelativePath || picked[0].name).split("/")[0] || "Local Folder") : "Local Folder";
+      const filesPayload = await Promise.all(picked.slice(0, 120).map(async (f) => ({
+        name: f.name,
+        path: f.webkitRelativePath || f.name,
+        content: await f.text(),
+      })));
+      await renderPickedFiles(rootFolder, filesPayload);
+    });
+  }
   document.getElementById("btnReloadDisk").addEventListener("click", () => refreshActiveGraphFromDisk(uiState, "Reloaded from local disk."));
   document.getElementById("btnExportSkeleton").addEventListener("click", async () => {
     if (!uiState.currentAnalysis) return;
@@ -350,14 +431,16 @@ async function initWorkspaceControls(uiState) {
       banner.textContent = `EXPORT FAILED: ${data.error || "Unknown error"}`;
     }
   });
-  document.getElementById("projectSelect").addEventListener("change", async (e) => {
+  document.getElementById("projectSelect").addEventListener("change", (e) => {
     const val = e.target.value;
     if (val === "__browse_local__") {
-      e.target.value = uiState.currentProjectId && uiState.projects[uiState.currentProjectId] ? uiState.currentProjectId : "";
-      await browseNativeExplorer();
+      e.target.value = uiState.currentProjectId && uiState.projects[uiState.currentProjectId]
+        ? uiState.currentProjectId
+        : (e.target.querySelector('option[value="__active_local__"]') ? "__active_local__" : (Object.keys(uiState.projects)[0] || ""));
+      openLocalBrowser("Browse Local Project");
       return;
     }
-    if (val) selectBuiltInProject(uiState, val);
+    if (val && val !== "__active_local__") selectBuiltInProject(uiState, val);
   });
   document.getElementById("btnTogglePlay").addEventListener("click", () => {
     document.getElementById("playPane").classList.toggle("visible");
@@ -404,7 +487,8 @@ async function initWorkspaceControls(uiState) {
     });
   };
   const openSearch = () => { searchModal.classList.add("open"); searchInput.value = ""; renderSearchResults(""); setTimeout(() => searchInput.focus(), 20); };
-  document.getElementById("btnSearch").addEventListener("click", openSearch);
+  const btnSearch = document.getElementById("btnSearch");
+  if (btnSearch) btnSearch.addEventListener("click", openSearch);
   searchInput.addEventListener("input", () => renderSearchResults(searchInput.value));
   searchModal.addEventListener("click", (e) => { if (e.target === searchModal) searchModal.classList.remove("open"); });
   const btnChooserCustom = document.getElementById("btnChooserCustom");
@@ -502,23 +586,16 @@ async function initWorkspaceControls(uiState) {
     WebSnake.renderWebSnake(ctx, snakeState, 20);
   }
 
-  // Load built-in projects into Choose Project overlay & dropdown
+  // Load built-in projects into top-bar dropdown (starts on blank infinite canvas)
   const res = await fetch("/api/projects");
   uiState.projects = await res.json();
   const sel = document.getElementById("projectSelect");
-  const grid = document.getElementById("chooserGrid");
-  sel.innerHTML = `<option value="">Choose Project...</option>`;
-  grid.innerHTML = "";
+  sel.innerHTML = `<option value="" disabled selected hidden>Select project...</option>`;
   Object.values(uiState.projects).forEach((p) => {
     const opt = document.createElement("option");
     opt.value = p.id;
     opt.textContent = `${p.name} (${p.badge})`;
     sel.appendChild(opt);
-    const card = document.createElement("div");
-    card.className = "chooser-item";
-    card.innerHTML = `<div class="proj-head"><span class="proj-name">${escHtml(p.name)}</span><span class="badge">${escHtml(p.badge)}</span></div><div class="proj-desc">${escHtml(p.desc)}</div>`;
-    card.addEventListener("click", () => selectBuiltInProject(uiState, p.id));
-    grid.appendChild(card);
   });
   const browseOpt = document.createElement("option");
   browseOpt.value = "__browse_local__";

@@ -199,23 +199,48 @@ def _analyze_local_paths(paths: list[Path]) -> dict:
 
 
 def _native_pick(mode: str) -> list[str]:
-    """Launch native Windows Explorer folder/file picker dialog."""
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    if mode == "folder":
-        code = (
-            "import tkinter as tk, tkinter.filedialog as fd, json; "
-            "r = tk.Tk(); r.withdraw(); r.lift(); r.attributes('-topmost', True); r.focus_force(); "
-            "p = fd.askdirectory(parent=r, title='Choose Project Folder'); r.destroy(); "
-            "print(json.dumps([p] if p else []))"
+    """Launch native Windows Explorer folder/file picker dialog in the foreground."""
+    if os.name == "nt":
+        if mode == "folder":
+            ps_script = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$owner = New-Object System.Windows.Forms.Form; "
+                "$owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
+                "$owner.Opacity = 0; $owner.ShowInTaskbar = $false; $owner.Show(); $owner.Activate(); "
+                "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                "$dlg.Description = 'Choose Project Folder'; "
+                "$dlg.UseDescriptionForTitle = $true; "
+                "$res = $dlg.ShowDialog($owner); $owner.Close(); "
+                "if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) { Write-Output $dlg.SelectedPath }"
+            )
+        else:
+            ps_script = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$owner = New-Object System.Windows.Forms.Form; "
+                "$owner.TopMost = $true; $owner.StartPosition = 'CenterScreen'; "
+                "$owner.Opacity = 0; $owner.ShowInTaskbar = $false; $owner.Show(); $owner.Activate(); "
+                "$dlg = New-Object System.Windows.Forms.OpenFileDialog; "
+                "$dlg.Title = 'Choose Source File(s)'; $dlg.Multiselect = $true; "
+                "$dlg.Filter = 'Code Files|*.py;*.js;*.mjs;*.ts;*.c;*.h;*.cpp;*.ino;*.rs;*.go|All Files|*.*'; "
+                "$res = $dlg.ShowDialog($owner); $owner.Close(); "
+                "if ($res -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileNames | ForEach-Object { Write-Output $_ } }"
+            )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps_script],
+            capture_output=True, text=True, timeout=180,
         )
-    else:
-        code = (
-            "import tkinter as tk, tkinter.filedialog as fd, json; "
-            "r = tk.Tk(); r.withdraw(); r.lift(); r.attributes('-topmost', True); r.focus_force(); "
-            "ps = fd.askopenfilenames(parent=r, title='Choose Source File(s)', filetypes=[('Code Files', '*.py *.js *.mjs *.ts *.c *.h *.cpp *.ino *.rs *.go'), ('All Files', '*.*')]); "
-            "r.destroy(); print(json.dumps(list(ps)))"
-        )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180, creationflags=creation_flags)
+        if proc.returncode == 0:
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            return lines
+        return []
+
+    code = (
+        "import tkinter as tk, tkinter.filedialog as fd, json; "
+        "r = tk.Tk(); r.withdraw(); r.lift(); r.attributes('-topmost', True); "
+        "p = fd.askdirectory(parent=r, title='Choose Project Folder'); r.destroy(); "
+        "print(json.dumps([p] if p else []))"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
     if proc.returncode == 0 and proc.stdout.strip():
         return json.loads(proc.stdout.strip())
     return []

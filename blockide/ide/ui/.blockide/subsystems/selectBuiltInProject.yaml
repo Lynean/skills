@@ -1,5 +1,5 @@
 subsystem: selectBuiltInProject
-loc: "workspace.js:L155-L175"
+loc: "workspace.js:L162-L181"
 desc: Selects one of the built-in example projects from the Choose Project overlay or top-bar dropdown.
 blocks:
   renderWorkspaceTabs:

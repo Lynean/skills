@@ -648,8 +648,15 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             s_ln = getattr(buf[0], "lineno", 0)
             e_ln = getattr(buf[-1], "end_lineno", s_ln)
             span = (e_ln - s_ln) + 1
-            # Only create an inline block for meaningful multi-statement or multi-line blocks (avoid noisy 1-line boxes)
-            if len(buf) < 2 and span < 3:
+            # Keep meaningful multi-statement blocks, multi-line expressions, or real single-line mutations/raises/aug-assigns
+            is_single_meaningful = len(buf) == 1 and (
+                span >= 2
+                or isinstance(buf[0], (ast.AugAssign, ast.Raise, ast.Assert))
+                or (isinstance(buf[0], ast.Assign) and any(isinstance(t, (ast.Subscript, ast.Attribute)) for t in buf[0].targets))
+                or (isinstance(buf[0], ast.Expr) and isinstance(buf[0].value, ast.Call) and isinstance(buf[0].value.func, ast.Attribute))
+                or (isinstance(buf[0], ast.Return) and buf[0].value is not None and not isinstance(buf[0].value, (ast.Name, ast.Constant)))
+            )
+            if len(buf) < 2 and not is_single_meaningful:
                 buf.clear()
                 return
             cell_lines = fn_src_lines[s_ln - 1 : min(e_ln, len(fn_src_lines))]
@@ -837,13 +844,21 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                                     py_aliases[o] = (src_root, src_lbl)
                         if not is_simple_alias:
                             inline_buf.append(st)
-                elif isinstance(st, ast.AugAssign) and isinstance(st.value, ast.Call):
-                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
-                    outs = [st.target.id] if isinstance(st.target, ast.Name) else []
-                    _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
-                elif isinstance(st, ast.Return) and isinstance(st.value, ast.Call):
-                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
-                    _record_py_call(st.value, ["return"], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
+                elif isinstance(st, ast.AugAssign):
+                    if isinstance(st.value, ast.Call) and resolve_callee(st.value)[0]:
+                        _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                        outs = [st.target.id] if isinstance(st.target, ast.Name) else []
+                        _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
+                    else:
+                        inline_buf.append(st)
+                elif isinstance(st, (ast.Assert, ast.Raise)):
+                    inline_buf.append(st)
+                elif isinstance(st, ast.Return) and st.value is not None:
+                    if isinstance(st.value, ast.Call) and resolve_callee(st.value)[0]:
+                        _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                        _record_py_call(st.value, ["return"], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
+                    elif not isinstance(st.value, (ast.Name, ast.Constant)):
+                        inline_buf.append(st)
                 elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
                     if resolve_callee(st.value)[0]:
                         _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
@@ -1517,6 +1532,80 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
         available_vars: set[str] = {_clean_param_name(p, lang=lang) for p in parent_meta.get("params", []) if _clean_param_name(p, lang=lang)}
         current_cell: dict[str, Any] | None = None
         cell_counter = 0
+        brace_inline_buf: list[tuple[int, str]] = []
+        brace_inline_counter = 0
+
+        def _flush_brace_inline(in_loop_flag: bool = False, g_lbl: str = "", g_root: str = "", err_flag: bool = False, loop_hdr_s: str = "") -> None:
+            nonlocal brace_inline_counter
+            if not brace_inline_buf:
+                return
+            exec_lines = [
+                (ln, rl) for ln, rl in brace_inline_buf
+                if rl.strip() and rl.strip() not in ("{", "}", "};", ");", ")", "]", "else {", "} else {", "try {")
+            ]
+            if not exec_lines:
+                brace_inline_buf.clear()
+                return
+            # Skip single trivial declaration/return lines; keep >=2 lines or single meaningful mutation/throw
+            is_single_mut = len(exec_lines) == 1 and bool(re.search(r"(?:[A-Za-z_]\w*(?:\.|->)[A-Za-z_]\w*\s*(?:=(?!=)|\+=|-=|\+\+|--)|\bthrow\b|\.(?:push|splice|delete|clear|set|insert|push_back)\()", exec_lines[0][1]))
+            if len(exec_lines) < 2 and not is_single_mut:
+                brace_inline_buf.clear()
+                return
+            s_ln = exec_lines[0][0]
+            e_ln = exec_lines[-1][0]
+            cell_body = "\n".join(rl for _, rl in brace_inline_buf)
+            out_vars: list[str] = []
+            for _, rl in exec_lines:
+                dm = decl_var_pat.match(rl.strip())
+                if dm:
+                    for gidx in (3, 5):
+                        if dm.group(gidx) and dm.group(gidx) not in out_vars and dm.group(gidx) not in ("err", "e", "i", "idx", "_"):
+                            out_vars.append(dm.group(gidx))
+            out_vars = out_vars[:4]
+            in_vars = [v for v in sorted(available_vars) if v not in out_vars and re.search(rf"\b{re.escape(v)}\b", cell_body)][:4]
+            brace_inline_counter += 1
+            cid = f"{fname}__step_{brace_inline_counter}"
+            title = f"Set {', '.join(out_vars[:2])}" if out_vars else f"Inline Step {brace_inline_counter}"
+            funcs[cid] = {
+                "id": cid,
+                "title": title,
+                "file": parent_meta.get("file", ""),
+                "filePath": parent_meta.get("filePath", ""),
+                "startLine": s_ln,
+                "endLine": e_ln,
+                "params": in_vars,
+                "outs": out_vars,
+                "code": cell_body,
+                "editableSource": cell_body,
+                "desc": f"Inline statements (L{s_ln}-L{e_ln}) inside {fname}().",
+                "examples": [],
+                "notes": [],
+                "group": parent_meta.get("group"),
+                "color": "slate",
+                "entry": False,
+                "reads": [],
+                "writes": [],
+                "readLabels": {},
+                "writeLabels": {},
+                "ioDocs": {},
+                "triggers": [],
+                "metaStartLine": s_ln,
+                "isSynthetic": True,
+                "isInline": True,
+            }
+            bodies[cid] = cell_body
+            calls.append({
+                "callee": cid,
+                "args": [(v, v, v) for v in in_vars],
+                "outs": out_vars,
+                "inLoop": in_loop_flag,
+                "loopHeader": loop_hdr_s,
+                "guard": g_lbl,
+                "guardRoot": g_root,
+                "isError": err_flag,
+            })
+            available_vars.update(out_vars)
+            brace_inline_buf.clear()
 
         def _record_brace_call(callee: str, raw_args: list[str], outs: list[str], in_loop_flag: bool, g_lbl: str, g_root: str, err_flag: bool, loop_hdr_s: str = "") -> None:
             # Unfold nested known calls inside arguments (e.g. `createTask(extractTaskPayload(body))`)
@@ -1602,6 +1691,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             if line.startswith("//") or line.startswith("/*") or line.startswith("#") or line.startswith("--"):
                 cm = cell_cmt_pat.match(line)
                 if cm:
+                    _flush_brace_inline()
                     _flush_inline_cell()
                     cell_counter += 1
                     cdesc = re.sub(r"\*/\s*$", "", cm.group(1) or "").strip() or f"Step {cell_counter}"
@@ -1682,6 +1772,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             m = call_line_pat.search(line)
             if m and m.group(2) in known and m.group(2) != fname:
                 matched_call = True
+                _flush_brace_inline(in_loop, cur_guard, cur_guard_root, cur_is_err, cur_loop_hdr)
                 if current_cell is not None:
                     current_cell["had_call"] = True
                 lhs = m.group(1).strip()
@@ -1698,6 +1789,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 mb = bare_call_pat.match(line)
                 if mb and mb.group(1) in known and mb.group(1) != fname:
                     matched_call = True
+                    _flush_brace_inline(in_loop, cur_guard, cur_guard_root, cur_is_err, cur_loop_hdr)
                     if current_cell is not None:
                         current_cell["had_call"] = True
                     callee = mb.group(1)
@@ -1706,11 +1798,23 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
 
             if not matched_call:
                 # Fallback: catch inline/nested calls to known functions with balanced parentheses
-                for callee, arg_str in _find_inline_known_calls(line, known, fname):
+                inline_hits = _find_inline_known_calls(line, known, fname)
+                if inline_hits:
+                    matched_call = True
+                    _flush_brace_inline(in_loop, cur_guard, cur_guard_root, cur_is_err, cur_loop_hdr)
+                for callee, arg_str in inline_hits:
                     if current_cell is not None:
                         current_cell["had_call"] = True
                     raw_args = _split_args(arg_str)
                     _record_brace_call(callee, raw_args, [], in_loop, cur_guard, cur_guard_root, cur_is_err, loop_hdr_s=cur_loop_hdr)
+
+            # Buffer non-call executable lines into compact INLINE blocks (when not inside an uncalled @cell)
+            if not matched_call and (current_cell is None or current_cell["had_call"]):
+                is_ctrl_only = bool(re.match(r"^(?:if\b|for\b|while\b|loop\b|else\b|try\b|catch\b|}\s*(?:else|catch)\b|return\s+[A-Za-z0-9_\"']+;?$)", line))
+                if not is_ctrl_only and line not in ("{", "}", "};", ");", ")", "]"):
+                    brace_inline_buf.append((abs_ln, raw_line))
+                elif brace_inline_buf and line in ("}", "};"):
+                    _flush_brace_inline(in_loop, cur_guard, cur_guard_root, cur_is_err, cur_loop_hdr)
 
             # Update brace depth & push/pop loop and guard stacks
             opens = line.count("{")
@@ -1775,6 +1879,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             while guard_stack and brace_depth <= guard_stack[-1][3]:
                 guard_stack.pop()
 
+        _flush_brace_inline()
         _flush_inline_cell()
 
         is_endpoint = bool(re.search(r"(?:^|_)(?:onRequest(?:Get|Post|Put|Delete|Patch)?|GET|POST|PUT|DELETE|PATCH|handler)$", fname))

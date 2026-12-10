@@ -3,11 +3,11 @@ loc: "renderer.js:L135-L419"
 desc: "Builds all draggable, in-place expandable HTML block cards (subsystems, leaf blocks, library blocks, and Global State store cards) into #nodeLayer."
 blocks:
   loadSavedOffsets:
-    loc: "state.js:L97-L106"
+    loc: "state.js:L99-L108"
     group: "State | Persistence"
     desc: Loads saved dragged block offsets from localStorage for the active project and graph scope.
   isDarkTheme:
-    loc: "state.js:L63-L66"
+    loc: "state.js:L65-L68"
     group: "State | Theme"
     desc: Returns true when dark theme is currently active on document.body.
   resolveBlockColor:
@@ -20,7 +20,7 @@ blocks:
     triggers: [span · click]
     desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
   renderGraphPipeline:
-    loc: "renderer.js:L862-L885"
+    loc: "renderer.js:L862-L893"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."

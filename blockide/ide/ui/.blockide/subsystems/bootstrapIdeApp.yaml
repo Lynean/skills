@@ -3,7 +3,7 @@ loc: "app.js:L9-L20"
 desc: "Bootstraps the Block-Diagram IDE frontend: creates shared uiState, loads theme & language packs, wires the resizable multi-tab side editor, initializes workspace controls & project picker, and renders the active dataflow graph."
 blocks:
   createUiState:
-    loc: "state.js:L9-L34"
+    loc: "state.js:L9-L36"
     group: "State | Store"
     desc: "Creates the shared UI state object holding active project, AST analysis, navigation breadcrumbs, block positions, zoom level, verification badges, and open side-editor tabs."
   initThemeAndPacks:
@@ -17,13 +17,13 @@ blocks:
     triggers: [Ctrl+S / drag splitter]
     desc: "Wires the resizable vertical splitter, Ctrl+S save shortcut, and textarea input/scroll listeners for the side editor pane."
   initWorkspaceControls:
-    loc: "workspace.js:L184-L479"
+    loc: "workspace.js:L184-L533"
     subsystem: subsystems/initWorkspaceControls.yaml
     group: "Workspace | Controls"
     triggers: [DOMContentLoaded / Ctrl+K / wheel]
     desc: "Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox."
   renderGraphPipeline:
-    loc: "renderer.js:L862-L885"
+    loc: "renderer.js:L862-L893"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."

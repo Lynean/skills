@@ -20,7 +20,7 @@ blocks:
       - "5 [L730-L815]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
       - "6 [L817-L852]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
   saveNodeOffsets:
-    loc: "state.js:L113-L128"
+    loc: "state.js:L115-L130"
     group: "State | Persistence"
     desc: "Persists manual dragged block offsets (dx, dy) to localStorage for the current graph scope."
 wires:

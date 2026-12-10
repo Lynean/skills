@@ -199,7 +199,8 @@ def _analyze_local_paths(paths: list[Path]) -> dict:
 
 
 def _native_pick(mode: str) -> list[str]:
-    """Launch native Windows Explorer picker via a short-lived tkinter subprocess."""
+    """Launch native Windows Explorer folder/file picker dialog."""
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if mode == "folder":
         code = (
             "import tkinter as tk, tkinter.filedialog as fd, json; "
@@ -211,10 +212,10 @@ def _native_pick(mode: str) -> list[str]:
         code = (
             "import tkinter as tk, tkinter.filedialog as fd, json; "
             "r = tk.Tk(); r.withdraw(); r.lift(); r.attributes('-topmost', True); r.focus_force(); "
-            "ps = fd.askopenfilenames(parent=r, title='Choose Source File(s)', filetypes=[('Code Files', '*.py *.js *.mjs *.ts *.c *.h *.cpp *.ino'), ('All Files', '*.*')]); "
+            "ps = fd.askopenfilenames(parent=r, title='Choose Source File(s)', filetypes=[('Code Files', '*.py *.js *.mjs *.ts *.c *.h *.cpp *.ino *.rs *.go'), ('All Files', '*.*')]); "
             "r.destroy(); print(json.dumps(list(ps)))"
         )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180, creationflags=creation_flags)
     if proc.returncode == 0 and proc.stdout.strip():
         return json.loads(proc.stdout.strip())
     return []

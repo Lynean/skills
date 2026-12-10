@@ -3,11 +3,11 @@ loc: "renderer.js:L428-L852"
 desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
 blocks:
   isDarkTheme:
-    loc: "state.js:L63-L66"
+    loc: "state.js:L65-L68"
     group: "State | Theme"
     desc: Returns true when dark theme is currently active on document.body.
   makeSvgEl:
-    loc: "state.js:L53-L58"
+    loc: "state.js:L55-L60"
     group: "State | Utils"
     desc: Creates an SVG element with attributes and optional text content.
   findFreePinY:
@@ -27,7 +27,7 @@ blocks:
     group: "Renderer | Interactions"
     desc: "Highlights a hovered block along with its directly connected wires, pins, and neighbor blocks while dimming unrelated elements."
   renderMinimap:
-    loc: "layout.js:L247-L281"
+    loc: "layout.js:L247-L296"
     group: "Layout | Minimap"
     desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
 enable_gates:

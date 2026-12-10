@@ -534,11 +534,9 @@
       <span>Dataflow Block IDE</span>
       <select id="projectSelect" class="project-select" title="Choose Project">
         <option value="">Choose Project…</option>
+        <option value="__browse_local__">Browse locally...</option>
       </select>
-      <button id="btnOpenFolder" class="accent" style="font-size:11.5px;">Open Folder</button>
-      <button id="btnOpenFile" style="font-size:11.5px;">Open File</button>
       <button id="btnReloadDisk" style="font-size:11.5px;display:none;" title="Re-read files directly from local disk">Reload</button>
-      <button id="btnOpenChooser" style="font-size:11.5px;">Choose Project</button>
     </div>
     <div class="toolbar">
       <button id="btnTheme" title="Toggle Dark / Light theme">Theme: Light</button>
@@ -547,9 +545,7 @@
       <button id="btnZoomOut" title="Zoom Out">-</button>
       <button id="btnZoomReset" title="Reset Zoom">100%</button>
       <button id="btnZoomIn" title="Zoom In">+</button>
-      <button id="btnResetLayout">Reset Layout</button>
       <button id="btnExportSkeleton" title="Export .blockide/index.yaml + subsystems/*.yaml for AI navigation">Export Skeleton</button>
-      <button id="btnCustom" class="accent">Analyze Custom Code</button>
       <button id="btnRunTests" class="primary">Run &amp; Verify</button>
     </div>
   </header>

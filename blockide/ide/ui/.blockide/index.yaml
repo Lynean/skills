@@ -22,7 +22,7 @@ subsystems:
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
     file: subsystems/drawSignalWires.yaml
   renderGraphPipeline:
-    loc: "renderer.js:L862-L885"
+    loc: "renderer.js:L862-L893"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
     children: [buildBlockCards, drawSignalWires]
     file: subsystems/renderGraphPipeline.yaml
@@ -61,9 +61,9 @@ subsystems:
     children: [renderGraphPipeline]
     file: subsystems/selectBuiltInProject.yaml
   initWorkspaceControls:
-    loc: "workspace.js:L184-L479"
+    loc: "workspace.js:L184-L533"
     desc: "Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox."
-    children: [renderGraphPipeline, drawSignalWires]
+    children: [drawSignalWires, renderGraphPipeline]
     file: subsystems/initWorkspaceControls.yaml
 schemas:
   candRect:
@@ -77,10 +77,10 @@ schemas:
     fields: [x1, y1, x2, y2]
   uiState:
     type: Object (uiState)
-    fields: [projects, currentProjectId, currentAnalysis, currentGraph, currentLocalPaths, currentWorkspaceTabs, activeTabIdx, navStack, layoutCols, nodePositions, nodeElements, openSignalKey, hoveredNodeId, lastTracedFns, blockVerifyResults, zoomLevel, openEditorTabs, activeEditorPath, langPacksByExt, browseCurDir, browseParentDir]
+    fields: [projects, currentProjectId, currentAnalysis, currentGraph, currentLocalPaths, currentWorkspaceTabs, activeTabIdx, navStack, layoutCols, nodePositions, nodeElements, openSignalKey, hoveredNodeId, lastTracedFns, blockVerifyResults, zoomLevel, panX, panY, openEditorTabs, activeEditorPath, langPacksByExt, browseCurDir, browseParentDir]
   createUiState:
     type: Object (uiState)
-    fields: [projects, currentProjectId, currentAnalysis, currentGraph, currentLocalPaths, currentWorkspaceTabs, activeTabIdx, navStack, layoutCols, nodePositions, nodeElements, openSignalKey, hoveredNodeId, lastTracedFns, blockVerifyResults, zoomLevel, openEditorTabs, activeEditorPath, langPacksByExt, browseCurDir, browseParentDir]
+    fields: [projects, currentProjectId, currentAnalysis, currentGraph, currentLocalPaths, currentWorkspaceTabs, activeTabIdx, navStack, layoutCols, nodePositions, nodeElements, openSignalKey, hoveredNodeId, lastTracedFns, blockVerifyResults, zoomLevel, panX, panY, openEditorTabs, activeEditorPath, langPacksByExt, browseCurDir, browseParentDir]
   palette:
     type: Object (palette)
     fields: [border, bg, strip, text]

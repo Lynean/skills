@@ -1,5 +1,5 @@
 subsystem: renderGraphPipeline
-loc: "renderer.js:L862-L885"
+loc: "renderer.js:L862-L893"
 desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
 blocks:
   computeTopologicalCols:
@@ -30,7 +30,7 @@ blocks:
       - "5 [L730-L815]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
       - "6 [L817-L852]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
   renderMinimap:
-    loc: "layout.js:L247-L281"
+    loc: "layout.js:L247-L296"
     group: "Layout | Minimap"
     desc: Draws the live bottom-right minimap showing scaled block rectangles and the current viewport frame.
 wires:

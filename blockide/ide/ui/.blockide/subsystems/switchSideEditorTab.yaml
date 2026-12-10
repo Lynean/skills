@@ -1,0 +1,21 @@
+subsystem: switchSideEditorTab
+loc: "side_editor.js:L91-L100"
+desc: Activates an already-open file tab in the right-side editor and refreshes its textarea and line gutter.
+blocks:
+  syncEditorGutter:
+    loc: "side_editor.js:L10-L24"
+    group: "Side Editor | View"
+    desc: Syncs the right-side editor line-number gutter and live syntax-highlighted overlay with the active textarea.
+  renderSideEditorTabs:
+    loc: "side_editor.js:L62-L84"
+    subsystem: subsystems/renderSideEditorTabs.yaml
+    group: "Side Editor | Tabs"
+    triggers: [el · click]
+    desc: "Renders the multi-file tab strip inside the right-side editor pane with dirty indicators (*) and close buttons."
+global_state:
+  uiState:
+    writes:
+      - "renderSideEditorTabs: write uiState"
+    reads:
+      - "syncEditorGutter: read uiState"
+      - "renderSideEditorTabs: read uiState"

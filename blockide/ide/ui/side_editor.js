@@ -1,16 +1,25 @@
 // BlockIDE UI — Resizable Multi-Tab Right-Side Code Editor Pane
 
-// @desc Syncs the right-side editor line-number gutter with the active textarea content and scroll offset.
+// @desc Syncs the right-side editor line-number gutter and live syntax-highlighted overlay with the active textarea.
 // @in editorTextarea: HTMLTextAreaElement - Code textarea
 // @in editorGutter: HTMLElement - Line-number gutter element
+// @in fileName: string - Active file name for language token selection
+// @in langPacksByExt: Object - Loaded declarative language packs
 // @out lineCount: number - Total line count rendered
 // @group Side Editor | View
-function syncEditorGutter(editorTextarea, editorGutter) {
-  const lineCount = editorTextarea.value.split("\n").length;
+function syncEditorGutter(editorTextarea, editorGutter, fileName = "", langPacksByExt = {}) {
+  const lines = editorTextarea.value.split("\n");
+  const lineCount = lines.length;
   const nums = [];
   for (let i = 1; i <= lineCount; i++) nums.push(i);
   editorGutter.textContent = nums.join("\n");
   editorGutter.scrollTop = editorTextarea.scrollTop;
+  const pre = typeof document !== "undefined" ? document.getElementById("editorHighlightPre") : null;
+  if (pre && typeof highlightCodeLine === "function") {
+    pre.innerHTML = lines.map((l) => highlightCodeLine(l, fileName, langPacksByExt)).join("\n") + "\n";
+    pre.scrollTop = editorTextarea.scrollTop;
+    pre.scrollLeft = editorTextarea.scrollLeft;
+  }
   return lineCount;
 }
 
@@ -33,10 +42,13 @@ function scrollSideEditorToBlock(editorTextarea, editorGutter, startLine, endLin
   editorTextarea.setSelectionRange(startOffset, Math.min(text.length, endOffset), "backward");
   editorTextarea.scrollTop = targetScroll;
   editorGutter.scrollTop = targetScroll;
+  const pre = typeof document !== "undefined" ? document.getElementById("editorHighlightPre") : null;
+  if (pre) { pre.scrollTop = targetScroll; pre.scrollLeft = editorTextarea.scrollLeft; }
   if (typeof requestAnimationFrame === "function") {
     requestAnimationFrame(() => {
       editorTextarea.scrollTop = targetScroll;
       editorGutter.scrollTop = targetScroll;
+      if (pre) { pre.scrollTop = targetScroll; pre.scrollLeft = editorTextarea.scrollLeft; }
     });
   }
   return startOffset;
@@ -83,7 +95,7 @@ function switchSideEditorTab(uiState, filePath) {
   document.getElementById("editorPathLabel").textContent = tab.path;
   const ta = document.getElementById("editorTextarea");
   ta.value = tab.content;
-  syncEditorGutter(ta, document.getElementById("editorGutter"));
+  syncEditorGutter(ta, document.getElementById("editorGutter"), tab.name, uiState.langPacksByExt);
   renderSideEditorTabs(uiState);
 }
 
@@ -182,9 +194,13 @@ function initSideEditor(uiState) {
   ta.addEventListener("input", () => {
     const tab = uiState.openEditorTabs.find((t) => t.path === uiState.activeEditorPath);
     if (tab) { tab.content = ta.value; tab.dirty = true; renderSideEditorTabs(uiState); }
-    syncEditorGutter(ta, gutter);
+    syncEditorGutter(ta, gutter, tab ? tab.name : "", uiState.langPacksByExt);
   });
-  ta.addEventListener("scroll", () => { gutter.scrollTop = ta.scrollTop; });
+  ta.addEventListener("scroll", () => {
+    gutter.scrollTop = ta.scrollTop;
+    const pre = document.getElementById("editorHighlightPre");
+    if (pre) { pre.scrollTop = ta.scrollTop; pre.scrollLeft = ta.scrollLeft; }
+  });
   ta.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();

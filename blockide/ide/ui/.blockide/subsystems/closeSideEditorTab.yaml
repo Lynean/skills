@@ -1,13 +1,14 @@
 subsystem: closeSideEditorTab
-loc: "side_editor.js:L95-L111"
+loc: "side_editor.js:L107-L123"
 desc: "Closes one file tab in the right-side editor, hiding the pane completely if it was the last open tab."
 blocks:
   switchSideEditorTab:
-    loc: "side_editor.js:L79-L88"
+    loc: "side_editor.js:L91-L100"
+    subsystem: subsystems/switchSideEditorTab.yaml
     group: "Side Editor | Tabs"
     desc: Activates an already-open file tab in the right-side editor and refreshes its textarea and line gutter.
   renderSideEditorTabs:
-    loc: "side_editor.js:L50-L72"
+    loc: "side_editor.js:L62-L84"
     subsystem: subsystems/renderSideEditorTabs.yaml
     group: "Side Editor | Tabs"
     triggers: [el · click]

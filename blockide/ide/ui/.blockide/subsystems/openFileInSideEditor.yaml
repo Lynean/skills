@@ -1,13 +1,14 @@
 subsystem: openFileInSideEditor
-loc: "side_editor.js:L123-L141"
+loc: "side_editor.js:L135-L153"
 desc: "Opens a file in the right-side editor (reusing its tab if already open) and scrolls straight to the target block's lines."
 blocks:
   switchSideEditorTab:
-    loc: "side_editor.js:L79-L88"
+    loc: "side_editor.js:L91-L100"
+    subsystem: subsystems/switchSideEditorTab.yaml
     group: "Side Editor | Tabs"
     desc: Activates an already-open file tab in the right-side editor and refreshes its textarea and line gutter.
   scrollSideEditorToBlock:
-    loc: "side_editor.js:L24-L43"
+    loc: "side_editor.js:L33-L55"
     group: "Side Editor | Navigation"
     desc: "Scrolls the side editor to the target block's line range and selects those exact lines."
   renderMinimap:

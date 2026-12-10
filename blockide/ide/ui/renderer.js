@@ -239,7 +239,10 @@ function buildBlockCards(uiState, graph, layoutCols) {
         ${casesHtml}
         ${notesHtml}
         ${codeBlockHtml}
-        <textarea class="exp-editor" spellcheck="false"></textarea>
+        <div class="exp-editor-wrap">
+          <pre class="exp-editor-pre" aria-hidden="true"></pre>
+          <textarea class="exp-editor" spellcheck="false"></textarea>
+        </div>
       </div>
     `;
 
@@ -295,13 +298,26 @@ function buildBlockCards(uiState, graph, layoutCols) {
     const popoutBtn = card.querySelector('[data-action="popout-editor"]');
     const cancelBtn = card.querySelector('[data-action="cancel-edit"]');
     const codePre = card.querySelector(".exp-code-container");
+    const editorWrap = card.querySelector(".exp-editor-wrap");
+    const editorPre = card.querySelector(".exp-editor-pre");
     const editorTa = card.querySelector(".exp-editor");
-    if (editBtn && editorTa) {
+    const syncInlineHighlight = () => {
+      if (!editorPre || !editorTa) return;
+      editorPre.innerHTML = editorTa.value.split("\n").map((l) => highlightCodeLine(l, fn.file || "", uiState.langPacksByExt)).join("\n") + "\n";
+      editorPre.scrollTop = editorTa.scrollTop;
+      editorPre.scrollLeft = editorTa.scrollLeft;
+    };
+    if (editBtn && editorTa && editorWrap) {
+      editorTa.addEventListener("input", syncInlineHighlight);
+      editorTa.addEventListener("scroll", () => {
+        if (editorPre) { editorPre.scrollTop = editorTa.scrollTop; editorPre.scrollLeft = editorTa.scrollLeft; }
+      });
       editBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         editorTa.value = fn.editableSource || fn.code || "";
+        syncInlineHighlight();
         codePre.style.display = "none";
-        editorTa.classList.add("active");
+        editorWrap.classList.add("active");
         editBtn.style.display = "none";
         saveBtn.style.display = "inline-block";
         if (popoutBtn) popoutBtn.style.display = "inline-block";
@@ -321,7 +337,7 @@ function buildBlockCards(uiState, graph, layoutCols) {
       }
       cancelBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        editorTa.classList.remove("active");
+        editorWrap.classList.remove("active");
         codePre.style.display = "block";
         editBtn.style.display = "inline-block";
         saveBtn.style.display = "none";

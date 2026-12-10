@@ -1,0 +1,21 @@
+subsystem: initSideEditor
+loc: "side_editor.js:L188-L228"
+desc: "Wires the resizable vertical splitter, Ctrl+S save shortcut, and textarea input/scroll listeners for the side editor pane."
+blocks:
+  syncEditorGutter:
+    loc: "side_editor.js:L10-L24"
+    group: "Side Editor | View"
+    desc: Syncs the right-side editor line-number gutter and live syntax-highlighted overlay with the active textarea.
+  saveSideEditorFile:
+    loc: "side_editor.js:L161-L179"
+    subsystem: subsystems/saveSideEditorFile.yaml
+    group: "Side Editor | IO"
+    triggers: [async await]
+    desc: Saves the active side-editor file to local disk via /api/write-file and triggers an immediate diagram refresh.
+global_state:
+  uiState:
+    writes:
+      - "saveSideEditorFile: write uiState"
+    reads:
+      - "syncEditorGutter: read uiState"
+      - "saveSideEditorFile: read uiState"

@@ -236,15 +236,11 @@ async function initWorkspaceControls(uiState) {
     drawSignalWires(uiState, boxes);
   });
 
-  // Infinite canvas: cursor-centered zoom (Ctrl+Wheel) & unbounded 2D pan (Wheel or drag)
+  // Infinite canvas: Ctrl+Wheel zooms; plain wheel scrolls code/editors only (canvas pans only via mouse drag)
   canvasScrollEl.addEventListener("wheel", (e) => {
-    e.preventDefault();
     if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
       applyZoom(uiState.zoomLevel * (e.deltaY < 0 ? 1.1 : 0.91), e.clientX, e.clientY);
-    } else {
-      uiState.panX = (uiState.panX || 0) - e.deltaX;
-      uiState.panY = (uiState.panY || 0) - e.deltaY;
-      applyViewportTransform();
     }
   }, { passive: false });
   canvasScrollEl.addEventListener("click", () => {

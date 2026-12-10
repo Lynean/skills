@@ -1,5 +1,5 @@
 subsystem: buildBlockCards
-loc: "renderer.js:L135-L419"
+loc: "renderer.js:L135-L435"
 desc: "Builds all draggable, in-place expandable HTML block cards (subsystems, leaf blocks, library blocks, and Global State store cards) into #nodeLayer."
 blocks:
   loadSavedOffsets:
@@ -20,7 +20,7 @@ blocks:
     triggers: [span · click]
     desc: "Renders the clickable subsystem breadcrumb trail (e.g. Main > Step Game) above the canvas."
   renderGraphPipeline:
-    loc: "renderer.js:L862-L893"
+    loc: "renderer.js:L878-L909"
     subsystem: subsystems/renderGraphPipeline.yaml
     group: "Renderer | Pipeline"
     desc: "Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap."
@@ -29,20 +29,20 @@ blocks:
     group: "Layout | Reflow"
     desc: "Measures actual expanded/compact block dimensions, dynamically spaces columns and rows so expanding multiple blocks pushes neighbors apart cleanly, and positions the bottom Global State bus row."
   drawSignalWires:
-    loc: "renderer.js:L428-L852"
+    loc: "renderer.js:L444-L868"
     subsystem: subsystems/drawSignalWires.yaml
     group: "Renderer | Wires"
     triggers: [pop · click, chip · click]
     desc: "Draws all orthogonal SVG signal wires (env rail, forward/bypass, feedback rail, output rail, and Global State bus) plus collision-free split output/input pins."
     cells:
-      - "1 [L465-L620]: Drawing non-overlapping dashed @group containers"
-      - "2 [L621-L650]: Routing Left Environment Input Rail"
-      - "3 [L652-L688]: Routing Forward and Bypass Signal Wires"
-      - "4 [L690-L728]: Routing Feedback and Right Output Rails"
-      - "5 [L730-L815]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
-      - "6 [L817-L852]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
+      - "1 [L481-L636]: Drawing non-overlapping dashed @group containers"
+      - "2 [L637-L666]: Routing Left Environment Input Rail"
+      - "3 [L668-L704]: Routing Forward and Bypass Signal Wires"
+      - "4 [L706-L744]: Routing Feedback and Right Output Rails"
+      - "5 [L746-L831]: Routing Global State 2-Highway Bus (1 Write Highway + 1 Read Highway per store)"
+      - "6 [L833-L868]: Routing Enable / Control Guard Wires (if-conditions from Global State or upstream blocks)"
   openFileInSideEditor:
-    loc: "side_editor.js:L123-L141"
+    loc: "side_editor.js:L135-L153"
     subsystem: subsystems/openFileInSideEditor.yaml
     group: "Side Editor | IO"
     triggers: [async await]

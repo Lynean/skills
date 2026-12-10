@@ -24,6 +24,8 @@ function createUiState() {
     lastTracedFns: [],
     blockVerifyResults: {},
     zoomLevel: 1.0,
+    panX: 0,
+    panY: 0,
     openEditorTabs: [],
     activeEditorPath: null,
     langPacksByExt: {},

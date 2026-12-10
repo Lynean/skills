@@ -177,8 +177,8 @@ function reflowBlockPositions(uiState) {
       const el = uiState.nodeElements[n.id];
       const p = uiState.nodePositions[n.id];
       const h = el ? el.offsetHeight : 76;
-      p.x = Math.max(24, curX + (p.dx || 0));
-      p.y = Math.max(36, curY + (p.dy || 0));
+      p.x = curX + (p.dx || 0);
+      p.y = curY + (p.dy || 0);
       if (el) {
         el.style.left = `${p.x}px`;
         el.style.top = `${p.y}px`;
@@ -211,8 +211,8 @@ function reflowBlockPositions(uiState) {
         el.style.minWidth = "205px";
       }
       const w = el ? el.offsetWidth : 205;
-      p.x = Math.max(24, sx + (p.dx || 0));
-      p.y = Math.max(36, storeY + (p.dy || 0));
+      p.x = sx + (p.dx || 0);
+      p.y = storeY + (p.dy || 0);
       if (el) {
         el.style.left = `${p.x}px`;
         el.style.top = `${p.y}px`;
@@ -249,12 +249,31 @@ function renderMinimap(uiState) {
   const mc = document.getElementById("minimapCanvas");
   if (!mc || !uiState.currentGraph) return false;
   const mctx = mc.getContext("2d");
-  const stage = document.getElementById("stage");
   const scroll = document.getElementById("canvasScroll");
-  const sw = Math.max(900, parseFloat(stage.style.width) || 900);
-  const sh = Math.max(520, parseFloat(stage.style.height) || 520);
-  const scale = Math.min((mc.width - 8) / sw, (mc.height - 8) / sh);
   const dark = typeof isDarkTheme === "function" && isDarkTheme();
+
+  const z = uiState.zoomLevel || 1;
+  const panX = uiState.panX || 0;
+  const panY = uiState.panY || 0;
+  const vx = -panX / z;
+  const vy = -panY / z;
+  const vw = (scroll ? scroll.clientWidth : 900) / z;
+  const vh = (scroll ? scroll.clientHeight : 600) / z;
+
+  let minX = vx, minY = vy, maxX = vx + vw, maxY = vy + vh;
+  Object.entries(uiState.nodePositions).forEach(([id, p]) => {
+    const el = uiState.nodeElements[id];
+    if (!el) return;
+    minX = Math.min(minX, p.x - 40);
+    minY = Math.min(minY, p.y - 40);
+    maxX = Math.max(maxX, p.x + el.offsetWidth + 40);
+    maxY = Math.max(maxY, p.y + el.offsetHeight + 40);
+  });
+  const worldW = Math.max(400, maxX - minX);
+  const worldH = Math.max(300, maxY - minY);
+  const scale = Math.min((mc.width - 10) / worldW, (mc.height - 10) / worldH);
+  const ox = 5 - minX * scale;
+  const oy = 5 - minY * scale;
 
   mctx.clearRect(0, 0, mc.width, mc.height);
   mctx.fillStyle = dark ? "#0b1120" : "#f1f5f9";
@@ -266,16 +285,12 @@ function renderMinimap(uiState) {
     const w = Math.max(4, el.offsetWidth * scale);
     const h = Math.max(3, el.offsetHeight * scale);
     mctx.fillStyle = p.isStore ? "#0284c7" : el.classList.contains("subsystem") ? "#ea580c" : el.classList.contains("library") ? "#64748b" : "#0ea5e9";
-    mctx.fillRect(4 + p.x * scale, 4 + p.y * scale, w, h);
+    mctx.fillRect(ox + p.x * scale, oy + p.y * scale, w, h);
   });
 
-  const vx = (scroll.scrollLeft / uiState.zoomLevel) * scale;
-  const vy = (scroll.scrollTop / uiState.zoomLevel) * scale;
-  const vw = (scroll.clientWidth / uiState.zoomLevel) * scale;
-  const vh = (scroll.clientHeight / uiState.zoomLevel) * scale;
   mctx.strokeStyle = dark ? "#f8fafc" : "#0f172a";
   mctx.lineWidth = 1.2;
-  mctx.strokeRect(4 + vx, 4 + vy, Math.min(mc.width - 8, vw), Math.min(mc.height - 8, vh));
+  mctx.strokeRect(ox + vx * scale, oy + vy * scale, vw * scale, vh * scale);
   const drawn = true;
   return drawn;
 }

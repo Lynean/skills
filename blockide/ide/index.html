@@ -197,14 +197,14 @@
     .test-banner.fail { display: block; background: rgba(225, 29, 72, 0.12); color: #e11d48; border-bottom: 1px solid #e11d48; }
 
     .canvas-scroll {
-      flex: 1; overflow: auto; background: var(--canvas-bg);
+      flex: 1; overflow: hidden; background: var(--canvas-bg);
       background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
       background-size: 20px 20px; position: relative; cursor: grab;
     }
     .canvas-scroll.panning { cursor: grabbing; user-select: none; }
-    .stage-wrap { position: relative; transform-origin: 0 0; }
+    .stage-wrap { position: absolute; top: 0; left: 0; transform-origin: 0 0; will-change: transform; }
     .stage {
-      position: relative; min-width: 100%; min-height: 100%;
+      position: relative; width: 1px; height: 1px; overflow: visible;
     }
 
     /* Verification dot / failure badge, Control-Flow Guard & Event Trigger chips (flat, zero glow) */

@@ -1,6 +1,6 @@
 ---
 name: block-ide-transform
-description: Transforms an existing codebase (Python, JS/TS, C/C++, Rust, Go, etc.) into a Block-Diagram IDE-ready project by adding BlockIDE comments (@entry, @desc, @in, @out, @group, @color, @if, @cell, @example), decomposing monolithic files if needed, generating the progressive-disclosure .blockide/ YAML skeleton (index.yaml + subsystems/*.yaml), and verifying zero regressions. Use when retrofitting, annotating, or visualizing an existing codebase. Don't use for writing brand-new code from scratch (use block-ide-code instead).
+description: Annotates an existing codebase (Python, JS/TS, C/C++, Rust, Go, etc.) for the Block-Diagram IDE by adding ONLY BlockIDE comments (@entry, @desc, @in, @out, @group, @color, @trigger, @if, @cell, @example, @note) without rewriting or modifying executable code, then generates the progressive-disclosure .blockide/ YAML skeleton (index.yaml + subsystems/*.yaml) and runs a verification check. Use when retrofitting, annotating, or visualizing an existing codebase. Don't use for writing brand-new code from scratch (use block-ide-code instead).
 ---
 
 # Block-Diagram IDE — Transform Existing Codebase (`block-ide-transform`)
@@ -9,6 +9,10 @@ This skill retrofits an **existing codebase** so it can be:
 1. Visualized live in the Simulink-style Dataflow Block-Diagram IDE (`ide/server.py`), and
 2. Navigated cleanly by AI agents via a progressive-disclosure **`.blockide/` YAML skeleton** (`index.yaml` -> `subsystems/<name>.yaml` -> exact `file:Lstart-Lend` or `@cell`).
 
+> **STRICT COMMENT-ONLY RULE:**
+> **NEVER rewrite, refactor, rename, split, reorder, or alter any executable code statement.**
+> Only insert BlockIDE comment lines (`# ...` or `// ...`). Every non-comment line of source code must remain **byte-for-byte identical**.
+
 > Compatible with Antigravity, Claude Code, Codex, Cursor, and Gemini CLI.
 
 ---
@@ -16,18 +20,25 @@ This skill retrofits an **existing codebase** so it can be:
 ## 1. Transformation Workflow (4 Mandatory Steps)
 
 ### Step 1 — Inventory & Baseline
-1. Inspect the target folder/file(s): list entry points, major functions/classes, shared mutable state (globals/stores/structs), and existing tests.
-2. Run the project's existing test suite first to establish a passing baseline (never break existing behavior).
+1. Inspect the target folder/file(s): list entry points, functions/methods/classes, shared mutable state (globals/stores/structs), and existing tests.
+2. Run the project's existing test suite first to establish a passing baseline.
 
-### Step 2 — Annotate & (Optionally) Decompose
-1. **Preserve 100% Behavior:** Keep all public APIs, CLI flags, UI features, and edge cases intact.
-2. **Add BlockIDE Comments:** Above each function/method, add `@desc`, `@in`, `@out`, `@group`, `@color`, `@trigger` (if event/timer-driven), and `@example` / `@note` where pure/testable. Mark the top-level orchestrator with `@entry`.
-3. **Add Inline `@cell` & `@if` Markers Where Helpful:**
-   - For long functions (>40 lines), insert `// @cell <step description>` (or `# @cell ...`) to split the body into collapsible logical cells.
-   - Above long, combined, or vague `if (...)` conditions, optionally add `// @if <natural condition>` so purple Enable wires read clearly without truncation.
-4. **Named Returns (Only When Needed for Clean Pins):** Ensure returned values match `@out <name>` (e.g. `const result = ...; return result;`).
-5. **Decompose Monoliths (If Requested or >500-Line Single File):** Split into focused domain modules + 1 thin `@entry` orchestrator, and extract shared mutable state into a single state object so the IDE renders a clean 2-highway `GLOBAL STATE` bus.
-6. **Multi-Project Repos:** Drop a `.blockide.json` manifest in the repo root if the repo contains multiple independent apps/services so the IDE opens them as tabs.
+### Step 2 — Add Comments Only (Zero Code Edits)
+1. **Function Header Comments:** Immediately above each function/method, insert `#` (Python) or `//` (JS/TS/C/Rust/Go) metadata comments:
+   - `@entry` on the top-level orchestrator function
+   - `@desc <plain English summary>`
+   - `@in <param>: <type> - <description>`
+   - `@out <var_or_return>: <type> - <description>`
+   - `@group <Domain> | <Sub-label>` and `@color <preset_or_hex>`
+   - `@trigger <target> · <event>` (if event/timer/interrupt-driven)
+   - `@example func(a, b) => expected` and `@note <caveat>` where pure/testable
+2. **Inline `@cell` & `@if` Comments Inside Function Bodies:**
+   - For long functions (>40 lines), insert `// @cell <step description>` (or `# @cell ...`) comment lines to split the block into collapsible logical cells **without changing any surrounding code**.
+   - Above long, combined, or vague `if (...)` statements, optionally insert `// @if <natural condition>` so purple Enable wires display a clear natural-language condition without truncation.
+3. **Do NOT Touch Executable Code:**
+   - Do not rename variables, do not extract helper functions, do not move lines, and do not reformat logic.
+   - Global State reads/writes (`read <var>` / `write <var>`) are inferred automatically from the existing AST — no code changes or `@reads`/`@writes` overrides required.
+4. **Optional Multi-Project Manifest:** If the repo contains multiple independent apps/services, you may add a `.blockide.json` manifest in the repo root so the IDE opens them as tabs.
 
 ### Step 3 — Generate `.blockide/` AI Skeleton (Mandatory)
 Run the analyzer CLI to generate the progressive-disclosure YAML skeleton:
@@ -39,9 +50,9 @@ This writes:
 - `<project_folder>/.blockide/subsystems/<name>.yaml` — per-subsystem blocks, `@cell` line ranges, dataflow wires, purple Enable gates, and Global State reads/writes.
 
 ### Step 4 — Verify Run (Mandatory)
-1. **Code Parity:** Re-run the project's existing test suite (and any new `@example` checks via `spec_runner.py` / **Run & Verify** in the IDE) and confirm **100% pass** after adding comments/refactors.
-2. **Graph & Skeleton Verification:** Confirm `analyzer.py` extracts the `@entry` graph, subsystems, Global State bus, and `.blockide/index.yaml` cleanly with zero parse errors.
-3. **Optional Visual Check:** Launch `python ide/server.py --open <project_folder> --browser` to inspect the live diagram.
+1. **Diff Check (Comment-Only Guarantee):** Confirm via `git diff` that **only comment lines** (and `.blockide/` / optional `.blockide.json`) were added — zero executable code lines modified.
+2. **Test Verification:** Re-run the project's existing test suite (and `spec_runner.py` / **Run & Verify** in the IDE for any `@example` cases) and confirm **100% pass**.
+3. **Graph & Skeleton Verification:** Confirm `analyzer.py` parses cleanly and writes `.blockide/index.yaml` + `subsystems/*.yaml` with zero errors.
 
 ---
 

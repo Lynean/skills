@@ -183,22 +183,47 @@ function selectBuiltInProject(uiState, pid) {
 // @color blue
 async function initWorkspaceControls(uiState) {
   const canvasScrollEl = document.getElementById("canvasScroll");
-  const applyZoom = (z) => {
-    uiState.zoomLevel = Math.max(0.45, Math.min(1.6, Math.round(z * 100) / 100));
-    document.getElementById("stageWrap").style.transform = `scale(${uiState.zoomLevel})`;
-    document.getElementById("btnZoomReset").textContent = `${Math.round(uiState.zoomLevel * 100)}%`;
+  const stageWrapEl = document.getElementById("stageWrap");
+  const applyViewportTransform = () => {
+    const z = uiState.zoomLevel || 1;
+    const px = uiState.panX || 0;
+    const py = uiState.panY || 0;
+    stageWrapEl.style.transform = `translate(${px}px, ${py}px) scale(${z})`;
+    const gridStep = Math.max(8, 20 * z);
+    canvasScrollEl.style.backgroundSize = `${gridStep}px ${gridStep}px`;
+    canvasScrollEl.style.backgroundPosition = `${px}px ${py}px`;
+    document.getElementById("btnZoomReset").textContent = `${Math.round(z * 100)}%`;
     renderMinimap(uiState);
+  };
+  const applyZoom = (z, pivotClientX = null, pivotClientY = null) => {
+    const oldZ = uiState.zoomLevel || 1;
+    const newZ = Math.max(0.2, Math.min(2.5, Math.round(z * 100) / 100));
+    const rect = canvasScrollEl.getBoundingClientRect();
+    const cx = pivotClientX !== null ? pivotClientX - rect.left : rect.width / 2;
+    const cy = pivotClientY !== null ? pivotClientY - rect.top : rect.height / 2;
+    const worldX = (cx - (uiState.panX || 0)) / oldZ;
+    const worldY = (cy - (uiState.panY || 0)) / oldZ;
+    uiState.zoomLevel = newZ;
+    uiState.panX = cx - worldX * newZ;
+    uiState.panY = cy - worldY * newZ;
+    applyViewportTransform();
+  };
+  const resetViewport = () => {
+    uiState.zoomLevel = 1.0;
+    uiState.panX = 0;
+    uiState.panY = 0;
+    applyViewportTransform();
   };
 
   document.getElementById("btnTheme").addEventListener("click", () => applyUiTheme(uiState, isDarkTheme() ? "light" : "dark"));
-  document.getElementById("btnZoomIn").addEventListener("click", () => applyZoom(uiState.zoomLevel + 0.12));
-  document.getElementById("btnZoomOut").addEventListener("click", () => applyZoom(uiState.zoomLevel - 0.12));
-  document.getElementById("btnZoomReset").addEventListener("click", () => applyZoom(1.0));
+  document.getElementById("btnZoomIn").addEventListener("click", () => applyZoom(uiState.zoomLevel + 0.14));
+  document.getElementById("btnZoomOut").addEventListener("click", () => applyZoom(uiState.zoomLevel - 0.14));
+  document.getElementById("btnZoomReset").addEventListener("click", resetViewport);
   document.getElementById("btnResetLayout").addEventListener("click", () => {
     if (!uiState.navStack.length) return;
     const gid = uiState.navStack[uiState.navStack.length - 1];
     try { localStorage.removeItem(`blockide_layout_${uiState.currentProjectId}_${gid}`); } catch {}
-    applyZoom(1.0);
+    resetViewport();
     renderGraphPipeline(uiState, gid);
   });
   document.getElementById("btnCollapseAll").addEventListener("click", () => {
@@ -212,10 +237,16 @@ async function initWorkspaceControls(uiState) {
     drawSignalWires(uiState, boxes);
   });
 
-  // Canvas zoom, drag-to-pan, and close signal popovers on background click
-  canvasScrollEl.addEventListener("scroll", () => renderMinimap(uiState));
+  // Infinite canvas: cursor-centered zoom (Ctrl+Wheel) & unbounded 2D pan (Wheel or drag)
   canvasScrollEl.addEventListener("wheel", (e) => {
-    if (e.ctrlKey || e.metaKey) { e.preventDefault(); applyZoom(uiState.zoomLevel + (e.deltaY < 0 ? 0.08 : -0.08)); }
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) {
+      applyZoom(uiState.zoomLevel * (e.deltaY < 0 ? 1.1 : 0.91), e.clientX, e.clientY);
+    } else {
+      uiState.panX = (uiState.panX || 0) - e.deltaX;
+      uiState.panY = (uiState.panY || 0) - e.deltaY;
+      applyViewportTransform();
+    }
   }, { passive: false });
   canvasScrollEl.addEventListener("click", () => {
     // @if signal popover is open
@@ -225,16 +256,21 @@ async function initWorkspaceControls(uiState) {
       drawSignalWires(uiState, boxes);
     }
   });
-  let panning = false, panX = 0, panY = 0, panL = 0, panT = 0;
+  let panning = false, panStartX = 0, panStartY = 0, panOriginX = 0, panOriginY = 0;
   canvasScrollEl.addEventListener("pointerdown", (e) => {
     if (e.target.closest(".block-card") || e.target.closest(".signal-chip")) return;
-    panning = true; panX = e.clientX; panY = e.clientY; panL = canvasScrollEl.scrollLeft; panT = canvasScrollEl.scrollTop;
+    panning = true;
+    panStartX = e.clientX;
+    panStartY = e.clientY;
+    panOriginX = uiState.panX || 0;
+    panOriginY = uiState.panY || 0;
     canvasScrollEl.classList.add("panning");
   });
   window.addEventListener("pointermove", (e) => {
     if (!panning) return;
-    canvasScrollEl.scrollLeft = panL - (e.clientX - panX);
-    canvasScrollEl.scrollTop = panT - (e.clientY - panY);
+    uiState.panX = panOriginX + (e.clientX - panStartX);
+    uiState.panY = panOriginY + (e.clientY - panStartY);
+    applyViewportTransform();
   });
   window.addEventListener("pointerup", () => { if (panning) { panning = false; canvasScrollEl.classList.remove("panning"); } });
 
@@ -346,7 +382,10 @@ async function initWorkspaceControls(uiState) {
         searchModal.classList.remove("open");
         const p = uiState.nodePositions[it.nid];
         if (p) {
-          canvasScrollEl.scrollTo({ left: Math.max(0, p.x * uiState.zoomLevel - 160), top: Math.max(0, p.y * uiState.zoomLevel - 120), behavior: "smooth" });
+          const z = uiState.zoomLevel || 1;
+          uiState.panX = canvasScrollEl.clientWidth / 2 - (p.x + 90) * z;
+          uiState.panY = canvasScrollEl.clientHeight / 2 - (p.y + 40) * z;
+          applyViewportTransform();
           setHoverFocus(uiState, it.nid);
           setTimeout(() => setHoverFocus(uiState, null), 1600);
         }

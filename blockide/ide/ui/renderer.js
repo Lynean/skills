@@ -863,6 +863,14 @@ function renderGraphPipeline(uiState, graphId) {
   uiState.hoveredNodeId = null;
   const stageEl = document.getElementById("stage");
   if (stageEl) stageEl.classList.remove("has-hover");
+  if (!uiState.currentGraph || uiState.currentGraph.id !== graphId) {
+    uiState.panX = 0;
+    uiState.panY = 0;
+    const sw = document.getElementById("stageWrap");
+    const cs = document.getElementById("canvasScroll");
+    if (sw) sw.style.transform = `translate(0px, 0px) scale(${uiState.zoomLevel || 1})`;
+    if (cs) cs.style.backgroundPosition = "0px 0px";
+  }
   if (!uiState.currentAnalysis || !uiState.currentAnalysis.graphs[graphId]) {
     uiState.currentGraph = null;
     document.getElementById("wireSvg").innerHTML = "";

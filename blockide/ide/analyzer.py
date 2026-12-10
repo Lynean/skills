@@ -754,7 +754,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
     if lang_pack and lang_pack.get("fnPattern"):
         fn_pat = re.compile(lang_pack["fnPattern"], re.M)
     elif lang == "javascript":
-        fn_pat = re.compile(r"^[ \t]*(async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{", re.M)
+        fn_pat = re.compile(r"^[ \t]*(?:export\s+(?:default\s+)?)?(async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{", re.M)
     else:
         fn_pat = re.compile(
             r"^[ \t]*(?:static\s+)?(?:const\s+)?(?:unsigned\s+)?[A-Za-z_]\w*(?:\s*\*+)?\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{",
@@ -774,6 +774,9 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 raw_p = m.group(2)
             if name in ("if", "while", "for", "switch", "match"):
                 continue
+            if name in funcs and funcs[name].get("file") != f["name"]:
+                stem = Path(f["name"]).stem.replace("[", "").replace("]", "")
+                name = f"{stem}_{name}"
             start_pos = m.start()
             brace_pos = m.end() - 1
             end_pos = _find_brace_block(src, brace_pos)
@@ -815,6 +818,41 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 **meta,
             }
             bodies[name] = body_text
+
+        # Also detect JS top-level DOMContentLoaded / window load entry listeners
+        if lang == "javascript":
+            dom_pat = re.compile(
+                r"^[ \t]*(?:document|window)\.addEventListener\s*\(\s*['\"](DOMContentLoaded|load)['\"]\s*,\s*(?:async\s*)?(?:\([^)]*\)\s*=>|function\s*\([^)]*\))\s*\{",
+                re.M,
+            )
+            for dm in dom_pat.finditer(src):
+                ev_name = dm.group(1)
+                start_pos = dm.start()
+                brace_pos = dm.end() - 1
+                end_pos = _find_brace_block(src, brace_pos)
+                start_ln = src[:start_pos].count("\n") + 1
+                end_ln = src[:end_pos].count("\n") + 1
+                meta = _extract_leading_meta(lines, start_ln, lang, comment_prefix=comment_prefix)
+                if not meta["triggers"]:
+                    meta["triggers"].append(f"document · {ev_name}")
+                if not meta["desc"]:
+                    meta["desc"] = f"Top-level {ev_name} application startup handler."
+                body_text = src[brace_pos + 1 : end_pos]
+                full_str = "\n".join(lines[meta["metaStartLine"] - 1 : end_ln])
+                dname = ev_name if ev_name not in funcs else f"{Path(f['name']).stem}_{ev_name}"
+                funcs[dname] = {
+                    "id": dname,
+                    "title": _pretty_title(dname),
+                    "file": f["name"],
+                    "filePath": f.get("path", ""),
+                    "startLine": start_ln,
+                    "endLine": end_ln,
+                    "params": [],
+                    "code": src[start_pos : end_pos + 1],
+                    "editableSource": full_str,
+                    **meta,
+                }
+                bodies[dname] = body_text
 
     known = set(funcs.keys())
     graphs: dict[str, dict[str, Any]] = {}
@@ -911,6 +949,15 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 raw_args = _split_args(mb.group(2))
                 args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
                 calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
+                continue
+
+            # Fallback: catch inline/nested calls to known functions (e.g. `"Set-Cookie": buildSessionCookie(token, req)` or `JSON.stringify(strip(x))`)
+            for mi in re.finditer(r"\b([A-Za-z_]\w*)\s*\(([^()]*)\)", line):
+                callee = mi.group(1)
+                if callee in known and callee != fname:
+                    raw_args = _split_args(mi.group(2))
+                    args = _extract_brace_args(raw_args, funcs[callee].get("params", []))
+                    calls.append({"callee": callee, "args": args, "outs": [], "inLoop": in_loop, "guard": cur_guard, "guardRoot": cur_guard_root, "isError": cur_is_err})
 
         is_top_main = fname in ("main", "app_main") or funcs[fname].get("entry")
         if len(calls) >= 2 or (len(calls) == 1 and is_top_main):
@@ -1066,6 +1113,29 @@ def _detect_shared_stores(
                 "kind": "store",
                 "accesses": accesses,
             }
+
+    if lang == "javascript":
+        # Detect top-level JS mutable state objects (e.g. `const state = { ... }`) accessed/mutated directly as globals
+        for gm in re.finditer(r"^(?:export\s+)?(?:const|let|var)\s+([a-z][A-Za-z0-9_]*)\s*=\s*\{", all_src, re.M):
+            gname = gm.group(1)
+            if gname in stores:
+                continue
+            g_accesses = []
+            for idx, c in enumerate(calls):
+                callee = c["callee"]
+                body = bodies.get(callee, "")
+                if re.search(rf"\b{re.escape(gname)}\.", body):
+                    writes = _js_body_mutates_param(body, gname)
+                    reads = bool(re.search(rf"\b{re.escape(gname)}\.[A-Za-z_]\w*(?!\s*=)", body)) or not writes
+                    g_accesses.append((idx, gname, reads, writes))
+            if any(w for _, _, _, w in g_accesses):
+                stores[gname] = {
+                    "id": f"store_{gname}",
+                    "var": gname,
+                    "title": f"Global State: {gname}",
+                    "kind": "store",
+                    "accesses": g_accesses,
+                }
 
     if lang == "c":
         for gm in re.finditer(r"^\s*static\s+([A-Za-z0-9_ \t\*]+?)\s+(g_[A-Za-z0-9_]+)(\[[^\]]+\])?\s*(?:=|;)", all_src, re.M):
@@ -1419,6 +1489,16 @@ def _extract_schemas(files: list[dict[str, str]], lang: str, res: dict[str, Any]
                         fields.append({"name": clean, "value": clean})
                 depth += stripped.count("{") + stripped.count("[") - stripped.count("}") - stripped.count("]")
             return fields
+
+        # Top-level JS state objects (e.g. `const state = { ... }`)
+        for gm in re.finditer(r"^(?:export\s+)?(?:const|let|var)\s+([a-z][A-Za-z0-9_]*)\s*=\s*\{", all_src, re.M):
+            gname = gm.group(1)
+            open_pos = gm.end() - 1
+            close_pos = _find_brace_block(all_src, open_pos)
+            if close_pos > open_pos:
+                fields = _parse_js_obj_fields(all_src[open_pos + 1 : close_pos])
+                if len(fields) >= 2 and gname not in schemas:
+                    schemas[gname] = {"type": f"Object ({gname})", "fields": fields}
 
         for fn_name, fn_meta in res.get("functions", {}).items():
             code = fn_meta.get("code", "")

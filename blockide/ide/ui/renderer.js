@@ -170,6 +170,13 @@ function buildBlockCards(uiState, graph, layoutCols) {
     const notesHtml = notes.length
       ? `<div class="exp-notes">${notes.map((nt) => `<div class="exp-note">Note: ${escHtml(nt)}</div>`).join("")}</div>`
       : "";
+    const consts = fn.constants || [];
+    const constsHtml = consts.length
+      ? `<table class="cases-table">
+           <thead><tr><th>Constant</th><th>Value</th></tr></thead>
+           <tbody>${consts.map((c) => `<tr><td class="case-in">${escHtml(c.name)}</td><td class="case-out">${escHtml(c.value)}</td></tr>`).join("")}</tbody>
+         </table>`
+      : "";
     const rawCode = fn.code || "";
     const codeCells = typeof splitCodeIntoCells === "function" ? splitCodeIntoCells(rawCode, fn.startLine || 1) : [];
     let codeBlockHtml = "";
@@ -237,6 +244,7 @@ function buildBlockCards(uiState, graph, layoutCols) {
           <button class="exp-btn" data-action="collapse">Collapse</button>
         </div>
         ${casesHtml}
+        ${constsHtml}
         ${notesHtml}
         ${codeBlockHtml}
         <div class="exp-editor-wrap">

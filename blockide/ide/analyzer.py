@@ -307,6 +307,14 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     if isinstance(t, ast.Name) and t.id.isupper() and len(t.id) > 2:
                         val_src = ast.unparse(node.value) if hasattr(ast, "unparse") else ""
                         py_globals[t.id] = val_src
+                    elif isinstance(t, (ast.Tuple, ast.List)) and isinstance(node.value, (ast.Tuple, ast.List)):
+                        for elt, val_elt in zip(t.elts, node.value.elts):
+                            if isinstance(elt, ast.Name) and elt.id.isupper() and len(elt.id) > 2:
+                                py_globals[elt.id] = ast.unparse(val_elt) if hasattr(ast, "unparse") else ""
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.target.id.isupper() and len(node.target.id) > 2:
+                    val_src = ast.unparse(node.value) if (node.value is not None and hasattr(ast, "unparse")) else ""
+                    py_globals[node.target.id] = val_src
             elif isinstance(node, ast.ClassDef):
                 cls_name = node.name
                 class_attrs[cls_name] = {}
@@ -604,8 +612,26 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             if len(g["edges"]) >= 1 or is_top_main or (len(calls) == 1 and calls[0]["callee"].endswith(".forward")):
                 graphs[fname] = g
 
+    # Attach read-only module constants (never mutated by any block) inside each block instead of on the canvas
+    mutated_py_globals: set[str] = set()
+    for gname in py_globals:
+        mut_re = re.compile(rf"\b{re.escape(gname)}(?:\[[^\]]+\])?\s*(?:=|\+=|-=|\.(?:append|extend|update|clear|pop|remove|insert|add|setdefault)\()")
+        for fname, btxt in py_bodies.items():
+            if gname in funcs.get(fname, {}).get("writes", []) or mut_re.search(btxt):
+                mutated_py_globals.add(gname)
+                break
+    readonly_py_consts = {k: v for k, v in py_globals.items() if k not in mutated_py_globals}
     for fn in funcs.values():
         fn["isSubsystem"] = fn["id"] in graphs
+        if not fn.get("isLibrary") and readonly_py_consts:
+            btxt = fn.get("code", "")
+            used_c = []
+            for cname, cval in readonly_py_consts.items():
+                if re.search(rf"\b{re.escape(cname)}\b", btxt):
+                    short_v = cval if len(cval) <= 72 else cval[:69] + "..."
+                    used_c.append({"name": cname, "value": short_v})
+            if used_c:
+                fn["constants"] = used_c
 
     entry = _pick_entry(funcs, graphs)
     return {
@@ -892,8 +918,24 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             if len(g["edges"]) >= 1 or is_top_main:
                 graphs[fname] = g
 
+    # Collect read-only constants (#define, top-level const UPPER_CASE) for C/C++/JS/TS/Rust/Go and attach inside expanded blocks
+    brace_consts: dict[str, str] = {}
+    for cm in re.finditer(r"^\s*#define\s+([A-Z][A-Z0-9_]{2,})\s+([^\n/]+)", all_src, re.M):
+        brace_consts[cm.group(1)] = cm.group(2).strip()
+    for cm in re.finditer(r"^\s*(?:export\s+)?(?:static\s+)?const\s+(?:[A-Za-z_]\w*(?:\s*\*+)?\s+)?([A-Z][A-Z0-9_]{2,})(?:\s*:\s*[^=]+)?\s*=\s*([^;\n]+)", all_src, re.M):
+        brace_consts[cm.group(1)] = cm.group(2).strip().rstrip(";")
+
     for fn in funcs.values():
         fn["isSubsystem"] = fn["id"] in graphs
+        if not fn.get("isLibrary") and brace_consts:
+            btxt = fn.get("code", "")
+            used_c = []
+            for cname, cval in brace_consts.items():
+                if re.search(rf"\b{re.escape(cname)}\b", btxt):
+                    short_v = cval if len(cval) <= 72 else cval[:69] + "..."
+                    used_c.append({"name": cname, "value": short_v})
+            if used_c:
+                fn["constants"] = used_c
 
     entry = _pick_entry(funcs, graphs)
     return {"entry": entry, "functions": funcs, "graphs": graphs}
@@ -964,7 +1006,7 @@ def _detect_shared_stores(
                     )
                     reads = (gname in fmeta.get("reads", [])) or (not writes)
                     g_accesses.append((idx, gname, reads, writes))
-            if len(g_accesses) >= 2 or any(w for _, _, _, w in g_accesses):
+            if any(w for _, _, _, w in g_accesses):
                 stores[gname] = {
                     "id": f"store_{gname}",
                     "var": gname,

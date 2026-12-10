@@ -621,6 +621,77 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 mutated_py_globals.add(gname)
                 break
     readonly_py_consts = {k: v for k, v in py_globals.items() if k not in mutated_py_globals}
+    # If this project exposes 2+ independent HTTP endpoints (Cloudflare onRequest*, Next.js GET/POST, etc.),
+    # synthesize a top-level API Router graph so every endpoint is immediately visible and drillable!
+    ep_pat = re.compile(r"(?:^|_)(?:onRequest(?:Get|Post|Put|Delete|Patch)?|GET|POST|PUT|DELETE|PATCH|handler)$")
+    endpoint_gids = [gid for gid in graphs if ep_pat.search(gid)]
+    if len(endpoint_gids) >= 2:
+        ep_nodes: list[dict[str, Any]] = []
+        ep_envs: list[dict[str, Any]] = []
+        ep_outs: list[dict[str, Any]] = []
+        for idx, gid in enumerate(endpoint_gids):
+            fmeta = funcs[gid]
+            nid = f"ep{idx}_{gid}"
+            trigs = fmeta.get("triggers") or []
+            ep_title = trigs[0].split("·")[0].strip() if trigs else fmeta["title"]
+            ep_nodes.append({
+                "id": nid,
+                "fn": gid,
+                "kind": "block",
+                "title": ep_title,
+                "file": fmeta.get("file", ""),
+                "group": fmeta.get("group") or "API Endpoints",
+                "color": fmeta.get("color") or "blue",
+                "triggers": trigs,
+                "guard": "",
+                "isError": False,
+                "inLoop": False,
+            })
+            ep_envs.append({"to": nid, "label": "HTTP request → context"})
+            ep_outs.append({"from": nid, "label": (fmeta.get("outs") or ["Response"])[0]})
+        funcs["__routes__"] = {
+            "id": "__routes__",
+            "title": "API Router",
+            "file": "",
+            "filePath": "",
+            "startLine": 1,
+            "endLine": 1,
+            "params": ["HTTP Request"],
+            "outs": ["HTTP Response"],
+            "code": "",
+            "editableSource": "",
+            "desc": f"Top-level HTTP API Router exposing {len(endpoint_gids)} endpoints.",
+            "examples": [],
+            "notes": [],
+            "group": None,
+            "color": None,
+            "entry": False,
+            "reads": [],
+            "writes": [],
+            "readLabels": {},
+            "writeLabels": {},
+            "ioDocs": {},
+            "triggers": ["HTTP"],
+            "metaStartLine": 1,
+            "isSynthetic": True,
+        }
+        graphs["__routes__"] = {
+            "id": "__routes__",
+            "title": "API Router",
+            "params": ["HTTP Request"],
+            "outs": ["HTTP Response"],
+            "desc": f"Top-level HTTP API Router exposing {len(endpoint_gids)} endpoints.",
+            "file": "",
+            "filePath": "",
+            "startLine": 1,
+            "endLine": 1,
+            "nodes": ep_nodes,
+            "stores": [],
+            "edges": [],
+            "envInputs": ep_envs,
+            "finalOutputs": ep_outs,
+        }
+
     for fn in funcs.values():
         fn["isSubsystem"] = fn["id"] in graphs
         if not fn.get("isLibrary") and readonly_py_consts:
@@ -1158,6 +1229,77 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
     for cm in re.finditer(r"^\s*(?:export\s+)?(?:static\s+)?const\s+(?:[A-Za-z_]\w*(?:\s*\*+)?\s+)?([A-Z][A-Z0-9_]{2,})(?:\s*:\s*[^=]+)?\s*=\s*([^;\n]+)", all_src, re.M):
         brace_consts[cm.group(1)] = cm.group(2).strip().rstrip(";")
 
+    # If this project exposes 2+ independent HTTP endpoints (Cloudflare onRequest*, Next.js GET/POST, etc.),
+    # synthesize a top-level API Router graph so every endpoint is immediately visible and drillable!
+    ep_pat = re.compile(r"(?:^|_)(?:onRequest(?:Get|Post|Put|Delete|Patch)?|GET|POST|PUT|DELETE|PATCH|handler)$")
+    endpoint_gids = [gid for gid in graphs if ep_pat.search(gid)]
+    if len(endpoint_gids) >= 2:
+        ep_nodes: list[dict[str, Any]] = []
+        ep_envs: list[dict[str, Any]] = []
+        ep_outs: list[dict[str, Any]] = []
+        for idx, gid in enumerate(endpoint_gids):
+            fmeta = funcs[gid]
+            nid = f"ep{idx}_{gid}"
+            trigs = fmeta.get("triggers") or []
+            ep_title = trigs[0].split("·")[0].strip() if trigs else fmeta["title"]
+            ep_nodes.append({
+                "id": nid,
+                "fn": gid,
+                "kind": "block",
+                "title": ep_title,
+                "file": fmeta.get("file", ""),
+                "group": fmeta.get("group") or "API Endpoints",
+                "color": fmeta.get("color") or "blue",
+                "triggers": trigs,
+                "guard": "",
+                "isError": False,
+                "inLoop": False,
+            })
+            ep_envs.append({"to": nid, "label": "HTTP request → context"})
+            ep_outs.append({"from": nid, "label": (fmeta.get("outs") or ["Response"])[0]})
+        funcs["__routes__"] = {
+            "id": "__routes__",
+            "title": "API Router",
+            "file": "",
+            "filePath": "",
+            "startLine": 1,
+            "endLine": 1,
+            "params": ["HTTP Request"],
+            "outs": ["HTTP Response"],
+            "code": "",
+            "editableSource": "",
+            "desc": f"Top-level HTTP API Router exposing {len(endpoint_gids)} endpoints.",
+            "examples": [],
+            "notes": [],
+            "group": None,
+            "color": None,
+            "entry": False,
+            "reads": [],
+            "writes": [],
+            "readLabels": {},
+            "writeLabels": {},
+            "ioDocs": {},
+            "triggers": ["HTTP"],
+            "metaStartLine": 1,
+            "isSynthetic": True,
+        }
+        graphs["__routes__"] = {
+            "id": "__routes__",
+            "title": "API Router",
+            "params": ["HTTP Request"],
+            "outs": ["HTTP Response"],
+            "desc": f"Top-level HTTP API Router exposing {len(endpoint_gids)} endpoints.",
+            "file": "",
+            "filePath": "",
+            "startLine": 1,
+            "endLine": 1,
+            "nodes": ep_nodes,
+            "stores": [],
+            "edges": [],
+            "envInputs": ep_envs,
+            "finalOutputs": ep_outs,
+        }
+
     for fn in funcs.values():
         fn["isSubsystem"] = fn["id"] in graphs
         if not fn.get("isLibrary") and brace_consts:
@@ -1584,6 +1726,8 @@ def _build_graph_from_calls(
 
 
 def _pick_entry(funcs: dict[str, dict[str, Any]], graphs: dict[str, dict[str, Any]]) -> str:
+    if "__routes__" in graphs:
+        return "__routes__"
     # If __main__ / main wraps the @entry function, start from main so the user sees the call-site inputs & outputs into @entry
     entry_ids = {fn["id"] for fn in funcs.values() if fn.get("entry")}
     for m_id in ("__main__", "main", "app_main"):

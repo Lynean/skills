@@ -46,7 +46,7 @@ Use `#` in Python and `//` in JS/TS/C/Rust/Go immediately above each function or
 | `@trigger` | `@trigger <target> · <event>` | Event/interrupt/timer badge (e.g. `#btnRun · click`, `120ms tick`) |
 | `@group` | `@group <Domain> \| <Sub-label>` | Dashed non-overlapping subsystem container around related blocks |
 | `@color` | `@color <preset_or_hex>` | Block color (`blue`, `green`, `orange`, `purple`, `red`, `teal`, `amber`, `slate`, or `#hex`) |
-| `@cell` | `@cell <step description>` *(inside body)* | Splits a block's code into collapsible notebook-style cells with descriptions |
+| `@cell` | `@cell <step description>` *(inside body)* | Labels meaningful non-function inline blocks (canvas title + `.blockide/` YAML `desc`) and splits code into collapsible cells (1-line only; no `@desc/@in/@out` needed) |
 | `@if` | `@if <natural condition>` *(optional, above `if`)* | Natural-language label for long/vague `if (...)` purple Enable wires |
 
 ---

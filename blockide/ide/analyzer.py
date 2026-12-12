@@ -177,6 +177,37 @@ def _extract_leading_meta(lines: list[str], start_line_1based: int, lang: str, c
     return meta
 
 
+def _extract_inline_comment_title(lines: list[str], start_line_1based: int, comment_prefix: str = "") -> str:
+    """Checks up to 2 lines above an auto-grouped inline block for a `@cell` or plain section comment."""
+    if not lines or start_line_1based <= 1:
+        return ""
+    idx = start_line_1based - 2
+    checked = 0
+    cell_re = re.compile(r"^(?://|#|/\*|--)\s*@cell\b[:\s-]*(.*)$", re.I)
+    plain_re = re.compile(r"^(?://|#|/\*|--)\s*(.*)$")
+    while idx >= 0 and checked < 3:
+        s = lines[idx].strip()
+        if not s:
+            idx -= 1
+            continue
+        checked += 1
+        cm = cell_re.match(s)
+        if cm:
+            txt = re.sub(r"\*/\s*$", "", cm.group(1) or "").strip()
+            if txt:
+                return txt[:72]
+        pm = plain_re.match(s)
+        if pm:
+            txt = re.sub(r"\*/\s*$", "", pm.group(1) or "").strip()
+            # Ignore other BlockIDE tags (@if, @desc, @in, etc.) and decorative divider lines
+            if txt and not txt.startswith("@") and not re.match(r"^[-=*#/_ ]+$", txt):
+                return txt[:72]
+            idx -= 1
+            continue
+        break
+    return ""
+
+
 def _pretty_title(name: str) -> str:
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
     s = s.replace("_", " ")
@@ -251,9 +282,11 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
     class_methods: dict[str, str] = {}
     var_class_types: dict[str, str] = {}  # var_name -> ClassName (inferred from ClassName() or type hint)
 
+    brace_file_lines: dict[str, list[str]] = {}
     for f in files:
         src = f["content"]
         lines = src.splitlines()
+        brace_file_lines[f["name"]] = lines
         py_file_lines[f["name"]] = lines
         tree = ast.parse(src, filename=f["name"])
         for node in tree.body:
@@ -686,7 +719,9 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             out_vars = out_vars[:4]
             inline_step_counter += 1
             cid = f"{fname}__step_{inline_step_counter}"
-            title = f"Set {', '.join(out_vars[:2])}" if out_vars else f"Inline Step {inline_step_counter}"
+            cmt_title = _extract_inline_comment_title(fn_src_lines, s_ln, "#")
+            title = cmt_title or (f"Set {', '.join(out_vars[:2])}" if out_vars else f"Inline Step {inline_step_counter}")
+            desc = cmt_title or f"Inline statements (L{s_ln}-L{e_ln}) inside {fname}()."
             funcs[cid] = {
                 "id": cid,
                 "title": title,
@@ -698,7 +733,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 "outs": out_vars,
                 "code": cell_body,
                 "editableSource": cell_body,
-                "desc": f"Inline statements (L{s_ln}-L{e_ln}) inside {fname}().",
+                "desc": desc,
                 "examples": [],
                 "notes": [],
                 "group": funcs[fname].get("group"),
@@ -1299,9 +1334,11 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             re.M,
         )
 
+    brace_file_lines: dict[str, list[str]] = {}
     for f in files:
         src = f["content"]
         lines = src.splitlines()
+        brace_file_lines[f["name"]] = lines
         for m in fn_pat.finditer(src):
             is_async = bool(lang == "javascript" and m.group(1)) or ("async " in m.group(0))
             if lang == "javascript" and not lang_pack:
@@ -1565,7 +1602,9 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             in_vars = [v for v in sorted(available_vars) if v not in out_vars and re.search(rf"\b{re.escape(v)}\b", cell_body)][:4]
             brace_inline_counter += 1
             cid = f"{fname}__step_{brace_inline_counter}"
-            title = f"Set {', '.join(out_vars[:2])}" if out_vars else f"Inline Step {brace_inline_counter}"
+            cmt_title = _extract_inline_comment_title(brace_file_lines.get(parent_meta.get("file", ""), []), s_ln, comment_prefix)
+            title = cmt_title or (f"Set {', '.join(out_vars[:2])}" if out_vars else f"Inline Step {brace_inline_counter}")
+            desc = cmt_title or f"Inline statements (L{s_ln}-L{e_ln}) inside {fname}()."
             funcs[cid] = {
                 "id": cid,
                 "title": title,
@@ -1577,7 +1616,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 "outs": out_vars,
                 "code": cell_body,
                 "editableSource": cell_body,
-                "desc": f"Inline statements (L{s_ln}-L{e_ln}) inside {fname}().",
+                "desc": desc,
                 "examples": [],
                 "notes": [],
                 "group": parent_meta.get("group"),

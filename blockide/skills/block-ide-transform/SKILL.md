@@ -33,7 +33,7 @@ This skill retrofits an **existing codebase** so it can be:
    - `@trigger <target> · <event>` (if event/timer/interrupt-driven)
    - `@example func(a, b) => expected` and `@note <caveat>` where pure/testable
 2. **Inline `@cell` & `@if` Comments Inside Function Bodies:**
-   - Inside long functions or functions with inline logic stages (validation, `fetch()` / API calls, DOM updates before helper calls), insert `// @cell <step description>` (or `# @cell ...`) comment lines. Pure-inline `@cell` sections are **automatically promoted into wired blocks on the canvas** without modifying any executable code, and also split the block's expanded code into collapsible cells.
+   - Inside long functions or above meaningful non-function inline logic blocks (validation, state/DOM updates, math, report assembly — skip trivial 1-line assignments), insert a concise 1-line `// @cell <meaningful action>` (or `# @cell ...`) comment. No `@desc/@in/@out` tags are needed on inline blocks: `analyzer.py` automatically uses that 1-line `@cell` (or a plain leading comment) as both the canvas `INLINE` block title and its `.blockide/subsystems/*.yaml` description, and also splits expanded code into collapsible cells.
    - Above long, combined, or vague `if (...)` statements, optionally insert `// @if <natural condition>` so purple Enable wires display a clear natural-language condition without truncation.
 3. **Do NOT Touch Executable Code:**
    - Do not rename variables, do not extract helper functions, do not move lines, and do not reformat logic.

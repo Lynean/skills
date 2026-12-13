@@ -931,6 +931,21 @@ async function initWorkspaceControls(uiState) {
   document.getElementById("btnBrowseUp").addEventListener("click", () => { if (uiState.browseParentDir) loadBrowseDir(uiState.browseParentDir); });
   document.getElementById("btnBrowseGo").addEventListener("click", () => loadBrowseDir(browseDirInput.value));
   browseDirInput.addEventListener("keydown", (e) => { if (e.key === "Enter") loadBrowseDir(browseDirInput.value); });
+  const btnBrowseNewFolder = document.getElementById("btnBrowseNewFolder");
+  if (btnBrowseNewFolder) {
+    btnBrowseNewFolder.addEventListener("click", async () => {
+      const name = (window.prompt("New folder name:") || "").trim();
+      if (!name) return;
+      const res = await fetch("/api/mkdir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dir: uiState.browseCurDir || browseDirInput.value, name }),
+      });
+      const data = await res.json();
+      if (!data.ok) { alert("Could not create folder: " + (data.error || "Unknown error")); return; }
+      await loadBrowseDir(data.path);
+    });
+  }
   document.getElementById("btnBrowseOpenFolder").addEventListener("click", () => { browseModal.classList.remove("open"); openLocalDiskPath(uiState, uiState.browseCurDir); });
   const nativeFolderInput = document.getElementById("nativeFolderInput");
   const supportedExt = /\.(py|js|mjs|cjs|ts|c|h|cpp|hpp|ino|rs|go|java)$/i;

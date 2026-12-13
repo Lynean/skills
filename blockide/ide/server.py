@@ -644,6 +644,22 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as exc:
                 return self._send_json({"ok": False, "error": str(exc)}, 500)
 
+        if parsed.path == "/api/mkdir":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            parent_dir = Path((body.get("dir") or "").strip() or str(ROOT))
+            folder_name = (body.get("name") or "").strip()
+            if not folder_name or any(ch in folder_name for ch in ("/", "\\", "..", ":", "*", "?", '"', "<", ">", "|")):
+                return self._send_json({"ok": False, "error": "Invalid folder name."}, 400)
+            if not parent_dir.is_dir():
+                return self._send_json({"ok": False, "error": "Parent directory does not exist."}, 400)
+            new_dir = parent_dir / folder_name
+            try:
+                new_dir.mkdir(parents=False, exist_ok=True)
+                return self._send_json({"ok": True, "path": str(new_dir), "name": folder_name})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 500)
+
         if parsed.path == "/api/open-tab":
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))

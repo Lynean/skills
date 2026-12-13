@@ -601,7 +601,7 @@ function drawSignalWires(uiState, boxes) {
     });
   });
 
-  // @cell Drawing yellow dashed LOOP containers around blocks inside for/while loops (label placed at bottom-left so it never overlaps top-left @group headers)
+  // @cell Drawing purple dashed LOOP containers around blocks inside for/while loops (label placed at bottom-left so it never overlaps top-left @group headers)
   const loopBuckets = {};
   nodes.forEach((n) => {
     if (!n.inLoop || !boxes[n.id]) return;
@@ -620,16 +620,16 @@ function drawSignalWires(uiState, boxes) {
     svg.appendChild(makeSvgEl("rect", {
       x: lx1, y: ly1, width: boxW, height: Math.max(40, ly2 - ly1), rx: 8,
       class: "loop-box",
-      fill: dark ? "rgba(250,204,21,0.08)" : "rgba(250,204,21,0.12)",
-      stroke: dark ? "#facc15" : "#ca8a04", "stroke-width": 1.6, "stroke-dasharray": "5 3",
+      fill: dark ? "rgba(192,132,252,0.11)" : "rgba(147,51,234,0.08)",
+      stroke: dark ? "#d8b4fe" : "#7e22ce", "stroke-width": 1.6, "stroke-dasharray": "5 3",
     }));
     svg.appendChild(makeSvgEl("rect", {
       x: lx1 + 8, y: ly2 - 20, width: pillW, height: 16, rx: 4,
-      fill: dark ? "#272410" : "#fef9c3", stroke: dark ? "#facc15" : "#ca8a04", "stroke-width": 1,
+      fill: dark ? "#2e1065" : "#f3e8ff", stroke: dark ? "#d8b4fe" : "#7e22ce", "stroke-width": 1,
     }));
     svg.appendChild(makeSvgEl("text", {
       x: lx1 + 14, y: ly2 - 9, class: "loop-label",
-      fill: dark ? "#fde047" : "#854d0e", "font-size": 10, "font-weight": 700,
+      fill: dark ? "#f3e8ff" : "#581c87", "font-size": 10, "font-weight": 700,
     }, lblText));
   });
 

@@ -2874,26 +2874,45 @@ def _build_graph_from_calls(
                 if ident not in ("not", "and", "or", "in", "is", "True", "False", "None", "null", "true", "false"):
                     guard_checked_vars.add(ident)
 
-    for idx, c in enumerate(calls):
-        nid = call_to_nid[idx]
-        fn_outs = funcs.get(c["callee"], {}).get("outs", [])
-        for o_idx, o in enumerate(c["outs"]):
-            if o in store_vars or o in guard_checked_vars:
+    # Only emit green finalOutput arrows for values actually returned by parent_fn
+    # (matching the top-bar OUT pills — never turn intermediate local variables into bogus exit arrows).
+    parent_outs_raw = funcs.get(parent_fn, {}).get("outs", [])
+    scope_return_vars: set[str] = {
+        o.split(":")[0].strip()
+        for o in parent_outs_raw
+        if o and o.split(":")[0].strip().lower() not in ("void", "none", "")
+    }
+    if parent_body_txt:
+        for rm in re.finditer(r"\breturn\s+([^;\n}]+)", parent_body_txt):
+            ret_expr = rm.group(1).strip()
+            if not ret_expr or ret_expr.lower() in ("none", "null", "undefined", "true", "false"):
                 continue
-            src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
-            if (nid, o) not in used_outputs and (nid, src_port) not in consumed_ports:
-                if (nid, src_port) not in seen_final:
-                    seen_final.add((nid, src_port))
-                    final_outputs.append({"from": nid, "label": src_port})
-        # Also emit green finalOutput arrows for declared @out pins even when the call-site didn't assign the return value
-        for out_name in fn_outs:
-            if out_name in store_vars:
-                continue
-            if any(o in guard_checked_vars for o in c["outs"]):
-                continue
-            if (nid, out_name) not in consumed_ports and (nid, out_name) not in seen_final:
-                seen_final.add((nid, out_name))
-                final_outputs.append({"from": nid, "label": out_name})
+            for ident in re.findall(r"\b([A-Za-z_]\w*)\b", ret_expr):
+                if ident not in ("return", "new", "await", "True", "False", "None", "null", "true", "false", "const", "let", "var"):
+                    scope_return_vars.add(ident)
+
+    if scope_return_vars:
+        for idx, c in enumerate(calls):
+            nid = call_to_nid[idx]
+            fn_outs = funcs.get(c["callee"], {}).get("outs", [])
+            for o_idx, o in enumerate(c["outs"]):
+                if o in store_vars or o in guard_checked_vars:
+                    continue
+                src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
+                if o not in scope_return_vars and src_port not in scope_return_vars:
+                    continue
+                if (nid, o) not in used_outputs and (nid, src_port) not in consumed_ports:
+                    if (nid, src_port) not in seen_final:
+                        seen_final.add((nid, src_port))
+                        final_outputs.append({"from": nid, "label": src_port})
+            for out_name in fn_outs:
+                if out_name in store_vars or out_name not in scope_return_vars:
+                    continue
+                if any(o in guard_checked_vars for o in c["outs"]):
+                    continue
+                if (nid, out_name) not in consumed_ports and (nid, out_name) not in seen_final:
+                    seen_final.add((nid, out_name))
+                    final_outputs.append({"from": nid, "label": out_name})
 
     store_nodes: list[dict[str, Any]] = []
     for var, st in stores_map.items():

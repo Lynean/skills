@@ -1179,14 +1179,15 @@ function renderAgentMarkdown(mdText) {
 
   const lines = placeholderSrc.split("\n");
   const out = [];
-  let inUl = false, inOl = false;
+  let inUl = false, inOl = false, inTable = false, tableHeaderDone = false;
   const closeLists = () => {
     if (inUl) { out.push("</ul>"); inUl = false; }
     if (inOl) { out.push("</ol>"); inOl = false; }
+    if (inTable) { out.push("</tbody></table>"); inTable = false; tableHeaderDone = false; }
   };
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
     const cbMatch = line.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
     if (cbMatch) {
       closeLists();
@@ -1196,6 +1197,34 @@ function renderAgentMarkdown(mdText) {
     if (!line) {
       closeLists();
       continue;
+    }
+    // Markdown pipe table support
+    if (line.startsWith("|") && line.endsWith("|")) {
+      const cells = line.slice(1, -1).split("|").map((c) => c.trim());
+      if (cells.every((c) => /^:?-{2,}:?$/.test(c))) {
+        tableHeaderDone = true;
+        continue;
+      }
+      if (!inTable) {
+        if (inUl) { out.push("</ul>"); inUl = false; }
+        if (inOl) { out.push("</ol>"); inOl = false; }
+        const nextLine = (lines[i + 1] || "").trim();
+        const hasSep = nextLine.startsWith("|") && nextLine.endsWith("|") && nextLine.slice(1, -1).split("|").every((c) => /^:?-{2,}:?$/.test(c.trim()));
+        if (hasSep) {
+          out.push(`<table><thead><tr>${cells.map((c) => `<th>${inlineFmt(c)}</th>`).join("")}</tr></thead><tbody>`);
+          inTable = true;
+          tableHeaderDone = false;
+          continue;
+        }
+      }
+      if (inTable) {
+        out.push(`<tr>${cells.map((c) => `<td>${inlineFmt(c)}</td>`).join("")}</tr>`);
+        continue;
+      }
+    } else if (inTable) {
+      out.push("</tbody></table>");
+      inTable = false;
+      tableHeaderDone = false;
     }
     if (/^---+$/.test(line)) {
       closeLists();

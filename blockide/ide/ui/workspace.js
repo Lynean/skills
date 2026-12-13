@@ -579,6 +579,7 @@ async function initWorkspaceControls(uiState) {
     btnAgentSend.disabled = true;
     try {
       const cwd = getActiveWorkDir();
+      const allowEditsEl = document.getElementById("agentAllowEdits");
       const resp = await fetch("/api/agent/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -587,6 +588,7 @@ async function initWorkspaceControls(uiState) {
           cli: agentCliSelect ? agentCliSelect.value : "claude",
           cwd,
           sessionId: agentSessionId,
+          allowEdits: allowEditsEl ? allowEditsEl.checked : true,
         }),
       });
       const data = await resp.json();

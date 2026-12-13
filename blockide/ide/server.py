@@ -691,11 +691,24 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
                 work_dir = work_dir.parent
             ctx = body.get("context") or {}
             session_id = (body.get("sessionId") or "").strip()
+            allow_edits = bool(body.get("allowEdits", True))
+
+            tag_guide = (
+                "BlockIDE Comment Syntax (use `#` for Python, `//` for JS/TS/C/C++/Rust/Go):\n"
+                "  Place directly above `def`/`class`/`function` (or above its decorators):\n"
+                "  # @desc One-line summary of what this block does\n"
+                "  # @in param_name: type - Meaning\n"
+                "  # @out return_name: type - Meaning\n"
+                "  # @group Domain | Subgroup\n"
+                "  # @color blue|green|teal|purple|orange|red\n"
+                "  Inside a function body: `# @cell Short logical step title`, `# @if Guard description`"
+            )
 
             if batch_items:
                 lines_out = [
                     f"[BlockIDE Batch Request — {len(batch_items)} item(s)]",
-                    "Process every item below in one pass. When edits to code or BlockIDE comments (@desc/@in/@out/@cell/@group/@if) are requested, edit the files on disk directly — the IDE will automatically reload the diagram. Reply concisely with a per-item summary.",
+                    "Process every item below in one pass. When edits to code or BlockIDE comments are requested, edit the files on disk directly — the IDE will automatically reload the diagram. Reply concisely in Markdown with a per-item summary.",
+                    tag_guide,
                     "",
                 ]
                 for idx, it in enumerate(batch_items, 1):
@@ -735,15 +748,25 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
 
             if cli_name == "claude":
                 cmd = [cli_bin, "-p", full_prompt, "--output-format", "json"]
+                if allow_edits:
+                    cmd.extend(["--permission-mode", "acceptEdits"])
                 if session_id:
                     cmd.extend(["--resume", session_id])
             elif cli_name == "gemini":
                 cmd = [cli_bin, "-p", full_prompt]
+                if allow_edits:
+                    cmd.append("--yolo")
             elif cli_name == "codex":
                 if session_id:
-                    cmd = [cli_bin, "exec", "resume", session_id, full_prompt]
+                    cmd = [cli_bin, "exec", "resume"]
+                    if allow_edits:
+                        cmd.append("--full-auto")
+                    cmd.extend([session_id, full_prompt])
                 else:
-                    cmd = [cli_bin, "exec", full_prompt]
+                    cmd = [cli_bin, "exec"]
+                    if allow_edits:
+                        cmd.append("--full-auto")
+                    cmd.append(full_prompt)
             else:
                 cmd = [cli_bin, "-p", full_prompt]
 

@@ -713,6 +713,11 @@
     }
     .agent-md pre code { border: none; padding: 0; background: transparent; }
     .agent-md hr { border: none; border-top: 1px solid var(--chrome-border); margin: 8px 0; }
+    .agent-md table { width: 100%; border-collapse: collapse; margin: 6px 0; font-size: 11px; }
+    .agent-md th, .agent-md td {
+      padding: 4px 6px; border: 1px solid var(--chrome-border); text-align: left; vertical-align: top;
+    }
+    .agent-md th { background: var(--table-head); font-weight: 700; }
     .agent-msg-actions {
       display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; padding-top: 5px;
       border-top: 1px solid var(--chrome-border);
@@ -852,9 +857,15 @@
       <div class="agent-queue" id="agentQueue"></div>
       <div class="agent-foot">
         <textarea id="agentInput" placeholder="Type change or question for selected block... (Ctrl+Enter to queue)"></textarea>
-        <div class="agent-foot-actions">
-          <button id="btnAgentQueue" title="Add prompt tied to current block/group/tab to batch queue">+ Queue</button>
-          <button id="btnAgentSend" class="primary">Send</button>
+        <div class="agent-foot-actions" style="align-items:center;justify-content:space-between;">
+          <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:var(--chrome-muted);cursor:pointer;user-select:none;" title="Grant CLI permission to edit files on disk (--permission-mode acceptEdits / --full-auto)">
+            <input type="checkbox" id="agentAllowEdits" checked />
+            <span>Allow file edits</span>
+          </label>
+          <div style="display:flex;gap:6px;">
+            <button id="btnAgentQueue" title="Add prompt tied to current block/group/tab to batch queue">+ Queue</button>
+            <button id="btnAgentSend" class="primary">Send</button>
+          </div>
         </div>
       </div>
     </aside>

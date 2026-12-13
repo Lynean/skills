@@ -209,6 +209,22 @@ def _extract_leading_meta(lines: list[str], start_line_1based: int, lang: str, c
     return meta
 
 
+def _find_inline_meta_start(lines: list[str], start_line_1based: int) -> int:
+    """Walk upward over contiguous comment lines directly above an inline block so Edit Code & Comments includes its @cell/@if/section comments."""
+    if not lines or start_line_1based <= 1:
+        return start_line_1based
+    meta_ln = start_line_1based
+    idx = start_line_1based - 2
+    while idx >= 0:
+        s = lines[idx].strip()
+        if s.startswith(("//", "#", "/*", "*", "--")):
+            meta_ln = idx + 1
+            idx -= 1
+            continue
+        break
+    return meta_ln
+
+
 def _extract_inline_comment_title(lines: list[str], start_line_1based: int, comment_prefix: str = "") -> str:
     """Checks up to 2 lines above an auto-grouped inline block for a `@cell` or plain section comment."""
     if not lines or start_line_1based <= 1:
@@ -1040,6 +1056,8 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             inline_step_counter += 1
             cid = f"{fname}__step_{inline_step_counter}"
             cmt_title = _extract_inline_comment_title(fn_src_lines, s_ln, "#")
+            meta_ln = _find_inline_meta_start(fn_src_lines, s_ln)
+            editable_body = "\n".join(fn_src_lines[meta_ln - 1 : min(e_ln, len(fn_src_lines))]) if fn_src_lines else cell_body
             title = cmt_title or (f"Set {', '.join(out_vars[:2])}" if out_vars else f"Inline Step {inline_step_counter}")
             desc = cmt_title or f"Inline statements (L{s_ln}-L{e_ln}) inside {fname}()."
             funcs[cid] = {
@@ -1052,7 +1070,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 "params": in_vars,
                 "outs": out_vars,
                 "code": cell_body,
-                "editableSource": cell_body,
+                "editableSource": editable_body,
                 "desc": desc,
                 "examples": [],
                 "notes": [],
@@ -1065,7 +1083,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 "writeLabels": {},
                 "ioDocs": {},
                 "triggers": [],
-                "metaStartLine": s_ln,
+                "metaStartLine": meta_ln,
                 "isSynthetic": True,
                 "isInline": True,
             }
@@ -2001,7 +2019,10 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             in_vars = [v for v in sorted(available_vars) if v not in out_vars and re.search(rf"\b{re.escape(v)}\b", cell_body)][:4]
             brace_inline_counter += 1
             cid = f"{fname}__step_{brace_inline_counter}"
-            cmt_title = _extract_inline_comment_title(brace_file_lines.get(parent_meta.get("filePath") or parent_meta.get("file", ""), []), s_ln, comment_prefix)
+            src_lines_b = brace_file_lines.get(parent_meta.get("filePath") or parent_meta.get("file", ""), [])
+            cmt_title = _extract_inline_comment_title(src_lines_b, s_ln, comment_prefix)
+            meta_ln_b = _find_inline_meta_start(src_lines_b, s_ln)
+            editable_body_b = "\n".join(src_lines_b[meta_ln_b - 1 : min(e_ln, len(src_lines_b))]) if src_lines_b else cell_body
             if not cmt_title and current_cell is not None and current_cell.get("desc") and not current_cell.get("used_title"):
                 cmt_title = current_cell["desc"][:72]
                 current_cell["used_title"] = True
@@ -2017,7 +2038,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 "params": in_vars,
                 "outs": out_vars,
                 "code": cell_body,
-                "editableSource": cell_body,
+                "editableSource": editable_body_b,
                 "desc": desc,
                 "examples": [],
                 "notes": [],
@@ -2030,7 +2051,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 "writeLabels": {},
                 "ioDocs": {},
                 "triggers": [],
-                "metaStartLine": s_ln,
+                "metaStartLine": meta_ln_b,
                 "isSynthetic": True,
                 "isInline": True,
             }

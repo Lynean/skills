@@ -103,9 +103,10 @@ function renderWorkspaceTabs(uiState) {
 // @in idx: number - Zero-based tab index
 // @writes uiState: set activeTabIdx, currentAnalysis, navStack
 // @group Workspace | Tabs
-async function activateWorkspaceTab(uiState, idx) {
+async function activateWorkspaceTab(uiState, idx, opts = {}) {
   const tab = uiState.currentWorkspaceTabs[idx];
   if (!tab) return;
+  const preserveView = !!opts.preserveView;
   uiState.activeTabIdx = idx;
   uiState.currentProjectId = `local_${tab.id}`;
   renderWorkspaceTabs(uiState);
@@ -180,44 +181,54 @@ async function activateWorkspaceTab(uiState, idx) {
   }
 
   uiState.currentAnalysis = tab.analysis;
-  uiState.navStack = [tab.entry || (tab.analysis && tab.analysis.entry)];
+  uiState.viewMode = "dataflow";
+  if (!preserveView) {
+    uiState.navStack = [tab.entry || (tab.analysis && tab.analysis.entry)];
+  }
   uiState.lastTracedFns = [];
   uiState.blockVerifyResults = {};
   const pCfg = (tab.analysis && tab.analysis.presetConfig) || null;
-  if (pCfg && pCfg.defaultView) {
-    uiState.viewMode = pCfg.defaultView;
-    const btnVm = document.getElementById("btnViewMode");
-    if (btnVm) btnVm.textContent = uiState.viewMode === "flow" ? "View: Flow" : "View: Dataflow";
-  }
   const pBadge = document.getElementById("presetBadge");
   if (pBadge) {
     if (pCfg && pCfg.label) { pBadge.textContent = `Preset: ${pCfg.label}`; pBadge.style.display = "inline-block"; }
     else { pBadge.style.display = "none"; }
   }
   renderWorkspaceTabs(uiState);
-  document.getElementById("canvasScroll").scrollTo({ left: 0, top: 0 });
-  renderBreadcrumbs(uiState);
-  renderGraphPipeline(uiState, uiState.navStack[0]);
+  if (!preserveView) {
+    document.getElementById("canvasScroll").scrollTo({ left: 0, top: 0 });
+    renderBreadcrumbs(uiState);
+    renderGraphPipeline(uiState, uiState.navStack[0]);
+  }
 }
 
-// @desc Re-reads the active local folder/file or built-in project from disk after a block or side-editor save and re-renders the current scope.
+// @desc Re-reads the active local folder/file or built-in project from disk while preserving active tab, breadcrumb scope, pan/zoom, and expanded blocks.
 // @in uiState: Object - Shared IDE state
 // @in statusMsg: string - Banner confirmation message
 // @writes uiState: refresh currentAnalysis and currentWorkspaceTabs
 // @group Workspace | Disk IO
 async function refreshActiveGraphFromDisk(uiState, statusMsg) {
-  const curScope = uiState.navStack[uiState.navStack.length - 1];
+  const savedNav = [...(uiState.navStack || [])];
+  const curScope = savedNav[savedNav.length - 1] || "";
   const curTab = uiState.activeTabIdx;
+  const savedPanX = uiState.panX;
+  const savedPanY = uiState.panY;
+  const savedZoom = uiState.zoomLevel;
+  const scrollEl = document.getElementById("canvasScroll");
+  const savedScrollLeft = scrollEl ? scrollEl.scrollLeft : 0;
+  const savedScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+  const expandedFns = new Set();
+  Object.values(uiState.nodeElements || {}).forEach((card) => {
+    if (card && card.classList.contains("expanded")) {
+      if (card.dataset.fn) expandedFns.add(card.dataset.fn);
+      if (card.dataset.nid) expandedFns.add(card.dataset.nid);
+    }
+  });
+
   const activeTabObj = uiState.currentWorkspaceTabs && uiState.currentWorkspaceTabs[curTab];
   if (activeTabObj && activeTabObj.path) {
     activeTabObj.analysis = null;
     activeTabObj.lazy = true;
-    await activateWorkspaceTab(uiState, curTab);
-    if (curScope && uiState.currentAnalysis && uiState.currentAnalysis.graphs[curScope]) {
-      uiState.navStack = curScope === uiState.currentAnalysis.entry ? [curScope] : [uiState.currentAnalysis.entry, curScope];
-      renderBreadcrumbs(uiState);
-      renderGraphPipeline(uiState, curScope);
-    }
+    await activateWorkspaceTab(uiState, curTab, { preserveView: true });
   } else if (uiState.currentLocalPaths && uiState.currentLocalPaths.length) {
     const r2 = await fetch("/api/open-path", {
       method: "POST",
@@ -227,22 +238,48 @@ async function refreshActiveGraphFromDisk(uiState, statusMsg) {
     const d2 = await r2.json();
     if (d2.ok) {
       uiState.currentWorkspaceTabs = d2.tabs || [];
-      await activateWorkspaceTab(uiState, Math.min(curTab, Math.max(0, uiState.currentWorkspaceTabs.length - 1)));
-      if (curScope && uiState.currentAnalysis && uiState.currentAnalysis.graphs[curScope]) {
-        uiState.navStack = curScope === uiState.currentAnalysis.entry ? [curScope] : [uiState.currentAnalysis.entry, curScope];
-        renderBreadcrumbs(uiState);
-        renderGraphPipeline(uiState, curScope);
-      }
+      await activateWorkspaceTab(uiState, Math.min(curTab, Math.max(0, uiState.currentWorkspaceTabs.length - 1)), { preserveView: true });
     }
   } else if (uiState.projects[uiState.currentProjectId]) {
     const r2 = await fetch("/api/projects");
     uiState.projects = await r2.json();
     uiState.currentAnalysis = uiState.projects[uiState.currentProjectId].analysis;
-    const targetScope = uiState.currentAnalysis.graphs[curScope] ? curScope : uiState.currentAnalysis.entry;
-    uiState.navStack = targetScope === uiState.currentAnalysis.entry ? [targetScope] : [uiState.currentAnalysis.entry, targetScope];
+  }
+
+  if (uiState.currentAnalysis) {
+    const graphs = uiState.currentAnalysis.graphs || {};
+    const validNav = savedNav.filter((gid) => graphs[gid]);
+    const targetScope = graphs[curScope] ? curScope : (validNav[validNav.length - 1] || uiState.currentAnalysis.entry);
+    uiState.navStack = validNav.length ? validNav : [targetScope];
+    if (uiState.navStack[uiState.navStack.length - 1] !== targetScope) uiState.navStack.push(targetScope);
     renderBreadcrumbs(uiState);
     renderGraphPipeline(uiState, targetScope);
+
+    // Re-expand any blocks that were open before reload
+    if (expandedFns.size > 0) {
+      let reopened = false;
+      Object.values(uiState.nodeElements || {}).forEach((card) => {
+        if (card && (expandedFns.has(card.dataset.fn) || expandedFns.has(card.dataset.nid))) {
+          card.classList.add("expanded");
+          const ch = card.querySelector(".exp-chevron");
+          if (ch) ch.textContent = card.classList.contains("store") ? "hide" : "collapse";
+          reopened = true;
+        }
+      });
+      if (reopened) {
+        const boxes = reflowBlockPositions(uiState);
+        drawSignalWires(uiState, boxes);
+      }
+    }
+    // Restore exact camera pan/zoom & scroll position
+    uiState.panX = savedPanX;
+    uiState.panY = savedPanY;
+    uiState.zoomLevel = savedZoom;
+    const stageWrap = document.getElementById("stageWrap");
+    if (stageWrap) stageWrap.style.transform = `translate(${uiState.panX || 0}px, ${uiState.panY || 0}px) scale(${uiState.zoomLevel || 1})`;
+    if (scrollEl) scrollEl.scrollTo({ left: savedScrollLeft, top: savedScrollTop });
   }
+
   const banner = document.getElementById("testBanner");
   banner.className = "test-banner pass";
   banner.textContent = statusMsg;
@@ -346,11 +383,7 @@ function selectBuiltInProject(uiState, pid) {
   uiState.lastTracedFns = [];
   uiState.blockVerifyResults = {};
   const pCfg = (proj.analysis && proj.analysis.presetConfig) || null;
-  if (pCfg && pCfg.defaultView) {
-    uiState.viewMode = pCfg.defaultView;
-    const btnVm = document.getElementById("btnViewMode");
-    if (btnVm) btnVm.textContent = uiState.viewMode === "flow" ? "View: Flow" : "View: Dataflow";
-  }
+  uiState.viewMode = "dataflow";
   const pBadge = document.getElementById("presetBadge");
   if (pBadge) {
     if (pCfg && pCfg.label) { pBadge.textContent = `Preset: ${pCfg.label}`; pBadge.style.display = "inline-block"; }
@@ -426,14 +459,6 @@ async function initWorkspaceControls(uiState) {
     applyViewportTransform();
   };
 
-  const btnViewMode = document.getElementById("btnViewMode");
-  if (btnViewMode) {
-    btnViewMode.addEventListener("click", () => {
-      uiState.viewMode = uiState.viewMode === "flow" ? "dataflow" : "flow";
-      btnViewMode.textContent = uiState.viewMode === "flow" ? "View: Flow" : "View: Dataflow";
-      if (uiState.currentGraph) renderGraphPipeline(uiState, uiState.currentGraph.id);
-    });
-  }
   // Agent Chat Drawer wiring (batch prompt queue + direct local CLI runner with automatic diagram reload)
   let agentSessionId = "";
   const agentBatch = [];
@@ -700,14 +725,7 @@ async function initWorkspaceControls(uiState) {
       if (data.ok && isExplainOnly) {
         pinNoteToCanvas(pinMeta.nodeId, pinMeta.title, replyStr);
       } else if (data.ok && data.shouldReload) {
-        const curScope = uiState.currentGraph ? uiState.currentGraph.id : "";
         await refreshActiveGraphFromDisk(uiState, "Reloaded diagram after agent edit.");
-        if (curScope && uiState.currentAnalysis && uiState.currentAnalysis.graphs[curScope]) {
-          uiState.navStack = [uiState.currentAnalysis.entry];
-          if (curScope !== uiState.currentAnalysis.entry) uiState.navStack.push(curScope);
-          renderBreadcrumbs(uiState);
-          renderGraphPipeline(uiState, curScope);
-        }
       }
     } catch (err) {
       if (pendingEl) setAssistantMsgContent(pendingEl, "Error: " + err.message, true);

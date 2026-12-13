@@ -594,29 +594,6 @@ function drawSignalWires(uiState, boxes) {
     maxY = Math.max(maxY, b.y + b.h + 140);
   });
   const stage = document.getElementById("stage");
-  // In Flow view, draw crisp execution-order arrows (#1 -> #2 -> #3 ...)
-  if (uiState.viewMode === "flow" && nodes.length >= 2) {
-    const ordered = [...nodes].sort((a, b) => (a.stepOrder || 0) - (b.stepOrder || 0));
-    for (let i = 0; i < ordered.length - 1; i++) {
-      const a = boxes[ordered[i].id], b = boxes[ordered[i + 1].id];
-      if (!a || !b) continue;
-      let d = "";
-      if (a.col === b.col) {
-        const cx = a.x + a.w / 2;
-        d = `M ${cx} ${a.y + a.h} L ${cx} ${b.y - 2}`;
-      } else {
-        const sx = a.x + a.w, sy = a.y + a.h / 2;
-        const tx = b.x - 2, ty = b.y + b.h / 2;
-        const mx = (sx + tx) / 2;
-        d = `M ${sx} ${sy} L ${mx} ${sy} L ${mx} ${ty} L ${tx} ${ty}`;
-      }
-      svg.appendChild(makeSvgEl("path", {
-        d, class: "svg-wire seq-flow", "data-from": ordered[i].id, "data-to": ordered[i + 1].id,
-        "marker-end": "url(#arrow-env)",
-      }));
-      wireCount++;
-    }
-  }
 
   stage.style.width = `${maxX}px`;
   stage.style.height = `${maxY}px`;
@@ -1180,30 +1157,6 @@ function drawSignalWires(uiState, boxes) {
     placePinGroup(tx, b.y - 6, [{ text: lbl, lookup: e.sourceLabel || e.label }], "enable", "pin-top", `en_${idx}`, e.from, e.to, false);
   });
 
-  // In Flow view, draw crisp execution-order arrows (#1 -> #2 -> #3 ...)
-  if (uiState.viewMode === "flow" && nodes.length >= 2) {
-    const ordered = [...nodes].sort((a, b) => (a.stepOrder || 0) - (b.stepOrder || 0));
-    for (let i = 0; i < ordered.length - 1; i++) {
-      const a = boxes[ordered[i].id], b = boxes[ordered[i + 1].id];
-      if (!a || !b) continue;
-      let d = "";
-      if (a.col === b.col) {
-        const cx = a.x + a.w / 2;
-        d = `M ${cx} ${a.y + a.h} L ${cx} ${b.y - 2}`;
-      } else {
-        const sx = a.x + a.w, sy = a.y + a.h / 2;
-        const tx = b.x - 2, ty = b.y + b.h / 2;
-        const mx = (sx + tx) / 2;
-        d = `M ${sx} ${sy} L ${mx} ${sy} L ${mx} ${ty} L ${tx} ${ty}`;
-      }
-      svg.appendChild(makeSvgEl("path", {
-        d, class: "svg-wire seq-flow", "data-from": ordered[i].id, "data-to": ordered[i + 1].id,
-        "marker-end": "url(#arrow-env)",
-      }));
-      wireCount++;
-    }
-  }
-
   // @cell Rendering Pinned Agent Explanation Note Cards on Canvas
   const noteBounds = renderCanvasNotes(uiState, boxes, svg);
   if (noteBounds) {
@@ -1541,14 +1494,7 @@ function renderGraphPipeline(uiState, graphId) {
   const graph = projectCollapsedGroups(uiState, rawGraph);
   uiState.currentGraph = graph;
   const forwardEdges = graph.edges.filter((e) => !e.feedback && !e.storeRole && !e.enableEdge);
-  let layoutCols;
-  if (uiState.viewMode === "flow") {
-    const ordered = [...graph.nodes].sort((a, b) => (a.stepOrder || 0) - (b.stepOrder || 0));
-    layoutCols = [];
-    for (let i = 0; i < ordered.length; i += 4) layoutCols.push(ordered.slice(i, i + 4));
-  } else {
-    layoutCols = computeTopologicalCols(graph.nodes, forwardEdges);
-  }
+  const layoutCols = computeTopologicalCols(graph.nodes, forwardEdges);
   uiState.layoutCols = layoutCols;
   const cardCount = buildBlockCards(uiState, graph, layoutCols);
   const boxes = reflowBlockPositions(uiState);

@@ -8,6 +8,7 @@ import http.server
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -420,6 +421,81 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
                 "indexYaml": idx_text,
             })
 
+        if parsed.path == "/api/agent/chat":
+            prompt_raw = (body.get("prompt") or "").strip()
+            if not prompt_raw:
+                return self._send_json({"ok": False, "error": "Empty prompt."}, 400)
+            cli_name = (body.get("cli") or "claude").strip().lower()
+            req_cwd = (body.get("cwd") or "").strip()
+            work_dir = Path(req_cwd) if req_cwd and Path(req_cwd).exists() else ROOT
+            if work_dir.is_file():
+                work_dir = work_dir.parent
+            ctx = body.get("context") or {}
+            session_id = (body.get("sessionId") or "").strip()
+
+            ctx_lines = ["[BlockIDE UI Context]"]
+            if ctx.get("scopeId"):
+                ctx_lines.append(f"Active scope: {ctx['scopeId']}")
+            if ctx.get("blockTitle"):
+                loc = f"{ctx.get('filePath', '')}:L{ctx.get('startLine', '')}-L{ctx.get('endLine', '')}" if ctx.get("filePath") else ""
+                ctx_lines.append(f"Selected block: {ctx['blockTitle']} ({ctx.get('blockFn', '')}) {loc}".strip())
+            if ctx.get("group"):
+                ctx_lines.append(f"Group: {ctx['group']}")
+            ctx_lines.append("If the user asks to edit code, comments (@desc/@cell/@group/@if), split, or combine blocks, edit the file on disk directly — the IDE will automatically reload the diagram. Keep your reply concise.")
+            full_prompt = "\n".join(ctx_lines) + "\n\nUser request:\n" + prompt_raw
+
+            cli_bin = shutil.which(cli_name)
+            if not cli_bin:
+                return self._send_json({
+                    "ok": False,
+                    "error": f"CLI '{cli_name}' not found on PATH. Install it or pick another installed CLI in the Agent panel.",
+                }, 400)
+
+            if cli_name == "claude":
+                cmd = [cli_bin, "-p", full_prompt, "--output-format", "json"]
+                if session_id:
+                    cmd.extend(["--resume", session_id])
+            elif cli_name == "gemini":
+                cmd = [cli_bin, "-p", full_prompt]
+            elif cli_name == "codex":
+                cmd = [cli_bin, "exec", full_prompt]
+            else:
+                cmd = [cli_bin, "-p", full_prompt]
+
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(work_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=180,
+                )
+                raw_out = (proc.stdout or "").strip()
+                raw_err = (proc.stderr or "").strip()
+                reply_text = raw_out or raw_err or "(no output)"
+                new_sid = session_id
+                if cli_name == "claude" and raw_out.startswith("{"):
+                    try:
+                        j = json.loads(raw_out)
+                        reply_text = j.get("result") or j.get("text") or raw_out
+                        new_sid = j.get("session_id") or session_id
+                    except Exception:
+                        pass
+                return self._send_json({
+                    "ok": proc.returncode == 0,
+                    "reply": reply_text,
+                    "sessionId": new_sid,
+                    "cli": cli_name,
+                    "shouldReload": proc.returncode == 0,
+                    "error": "" if proc.returncode == 0 else (raw_err or f"Exited with code {proc.returncode}"),
+                })
+            except subprocess.TimeoutExpired:
+                return self._send_json({"ok": False, "error": "Agent timed out after 180s."}, 504)
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 500)
+
         return self._send_json({"ok": False, "error": "Not found"}, 404)
 
     def do_GET(self):
@@ -442,6 +518,10 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/languages":
             return self._send_json({"ok": True, "languages": load_language_packs()})
+
+        if parsed.path == "/api/agent/status":
+            available = [c for c in ("claude", "gemini", "codex") if shutil.which(c)]
+            return self._send_json({"ok": True, "available": available, "default": available[0] if available else "claude"})
 
         if parsed.path == "/api/browse":
             qs = urllib.parse.parse_qs(parsed.query)

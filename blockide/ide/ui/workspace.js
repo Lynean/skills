@@ -243,6 +243,25 @@ function selectBuiltInProject(uiState, pid) {
   renderGraphPipeline(uiState, proj.analysis.entry);
 }
 
+// @desc Updates the Agent Chat context bar with the currently selected block or group.
+// @in uiState: Object - Shared IDE state
+// @group Workspace | Agent
+function updateAgentContextChip(uiState) {
+  const lbl = document.getElementById("agentCtxLabel");
+  const clr = document.getElementById("btnAgentClearCtx");
+  if (!lbl) return;
+  const c = uiState.selectedBlockContext;
+  if (c && c.blockTitle) {
+    const loc = c.filePath && c.startLine ? ` (${c.filePath.split(/[\\/]/).pop()}:L${c.startLine}-L${c.endLine})` : "";
+    lbl.textContent = `Target: ${c.blockTitle}${loc}`;
+    if (clr) clr.style.display = "inline-block";
+  } else {
+    const sc = uiState.currentGraph ? uiState.currentGraph.id : "Whole project";
+    lbl.textContent = `Scope: ${sc} (click any block to target)`;
+    if (clr) clr.style.display = "none";
+  }
+}
+
 // @desc Wires all top-bar controls, Local Disk Browser modal, Zoom/Pan, Ctrl+K Search, Custom Code Analyzer, Run & Verify, and Live Web Snake Sandbox.
 // @in uiState: Object - Shared IDE state
 // @out workspaceReady: boolean - True once workspace listeners and initial projects are wired
@@ -292,6 +311,104 @@ async function initWorkspaceControls(uiState) {
       if (uiState.currentGraph) renderGraphPipeline(uiState, uiState.currentGraph.id);
     });
   }
+  // Agent Chat Drawer wiring (direct local CLI runner with automatic diagram reload)
+  let agentSessionId = "";
+  const agentPane = document.getElementById("agentPane");
+  const agentLog = document.getElementById("agentLog");
+  const agentInput = document.getElementById("agentInput");
+  const agentCliSelect = document.getElementById("agentCliSelect");
+  const btnAgentSend = document.getElementById("btnAgentSend");
+  const appendAgentMsg = (text, cls) => {
+    if (!agentLog) return;
+    const div = document.createElement("div");
+    div.className = `agent-msg ${cls}`;
+    div.textContent = text;
+    agentLog.appendChild(div);
+    agentLog.scrollTop = agentLog.scrollHeight;
+    return div;
+  };
+  const sendAgentPrompt = async (overrideText = "") => {
+    const prompt = (overrideText || (agentInput ? agentInput.value : "")).trim();
+    if (!prompt || !btnAgentSend) return;
+    if (!overrideText && agentInput) agentInput.value = "";
+    appendAgentMsg(prompt, "user");
+    const pendingEl = appendAgentMsg("Running agent...", "assistant");
+    btnAgentSend.disabled = true;
+    try {
+      const cwd = (uiState.currentLocalPaths && uiState.currentLocalPaths[0]) || "";
+      const ctx = uiState.selectedBlockContext || { scopeId: uiState.currentGraph ? uiState.currentGraph.id : "" };
+      const resp = await fetch("/api/agent/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt,
+          cli: agentCliSelect ? agentCliSelect.value : "claude",
+          cwd,
+          context: ctx,
+          sessionId: agentSessionId,
+        }),
+      });
+      const data = await resp.json();
+      if (data.sessionId) agentSessionId = data.sessionId;
+      if (pendingEl) {
+        pendingEl.textContent = data.ok ? (data.reply || "(done)") : (data.error || data.reply || "Agent failed");
+        if (!data.ok) pendingEl.classList.add("err");
+      }
+      if (data.ok && data.shouldReload && uiState.currentLocalPaths && uiState.currentLocalPaths.length) {
+        const curScope = uiState.currentGraph ? uiState.currentGraph.id : "";
+        await openLocalDiskPath(uiState, uiState.currentLocalPaths[0]);
+        if (curScope && uiState.currentAnalysis && uiState.currentAnalysis.graphs[curScope]) {
+          uiState.navStack = [uiState.currentAnalysis.entry];
+          if (curScope !== uiState.currentAnalysis.entry) uiState.navStack.push(curScope);
+          renderBreadcrumbs(uiState);
+          renderGraphPipeline(uiState, curScope);
+        }
+      }
+    } catch (err) {
+      if (pendingEl) { pendingEl.textContent = "Error: " + err.message; pendingEl.classList.add("err"); }
+    } finally {
+      btnAgentSend.disabled = false;
+    }
+  };
+  const btnAgent = document.getElementById("btnAgent");
+  if (btnAgent && agentPane) {
+    btnAgent.addEventListener("click", async () => {
+      agentPane.classList.toggle("visible");
+      updateAgentContextChip(uiState);
+      if (agentPane.classList.contains("visible")) {
+        try {
+          const st = await (await fetch("/api/agent/status")).json();
+          if (st.ok && st.default && agentCliSelect) agentCliSelect.value = st.default;
+        } catch {}
+      }
+    });
+  }
+  const btnAgentClose = document.getElementById("btnAgentClose");
+  if (btnAgentClose && agentPane) btnAgentClose.addEventListener("click", () => agentPane.classList.remove("visible"));
+  const btnAgentReset = document.getElementById("btnAgentReset");
+  if (btnAgentReset) {
+    btnAgentReset.addEventListener("click", () => {
+      agentSessionId = "";
+      if (agentLog) agentLog.innerHTML = `<div class="agent-msg assistant">Started a fresh agent session.</div>`;
+    });
+  }
+  const btnAgentClearCtx = document.getElementById("btnAgentClearCtx");
+  if (btnAgentClearCtx) {
+    btnAgentClearCtx.addEventListener("click", () => {
+      uiState.selectedBlockContext = null;
+      updateAgentContextChip(uiState);
+    });
+  }
+  if (btnAgentSend) btnAgentSend.addEventListener("click", () => sendAgentPrompt());
+  if (agentInput) {
+    agentInput.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); sendAgentPrompt(); }
+    });
+  }
+  document.querySelectorAll("#agentQuickBar button").forEach((b) => {
+    b.addEventListener("click", () => sendAgentPrompt(b.dataset.q || ""));
+  });
+
   document.getElementById("btnTheme").addEventListener("click", () => applyUiTheme(uiState, isDarkTheme() ? "light" : "dark"));
   document.getElementById("btnZoomIn").addEventListener("click", () => applyZoom(uiState.zoomLevel + 0.14));
   document.getElementById("btnZoomOut").addEventListener("click", () => applyZoom(uiState.zoomLevel - 0.14));

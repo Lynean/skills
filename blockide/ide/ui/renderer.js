@@ -125,11 +125,29 @@ function attachCardInteractions(uiState, card, nid) {
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
     if (!moved) {
-      const isOpen = card.classList.toggle("expanded");
-      const ch = card.querySelector(".exp-chevron");
-      if (ch) ch.textContent = isOpen ? "collapse" : (card.classList.contains("store") ? "inspect" : "expand");
-      const boxes = reflowBlockPositions(uiState);
-      drawSignalWires(uiState, boxes);
+      // Update Agent Chat target context whenever a block is clicked
+      const fnId = card.dataset.fn || "";
+      const fnMeta = (uiState.currentAnalysis && uiState.currentAnalysis.functions && uiState.currentAnalysis.functions[fnId]) || null;
+      const nodeMeta = (uiState.currentGraph && uiState.currentGraph.nodes || []).find((x) => x.id === nid) || null;
+      if (fnMeta || nodeMeta) {
+        uiState.selectedBlockContext = {
+          scopeId: uiState.currentGraph ? uiState.currentGraph.id : "",
+          blockTitle: (nodeMeta && nodeMeta.title) || (fnMeta && fnMeta.title) || fnId,
+          blockFn: fnId,
+          filePath: (fnMeta && fnMeta.filePath) || "",
+          startLine: (fnMeta && fnMeta.startLine) || "",
+          endLine: (fnMeta && fnMeta.endLine) || "",
+          group: (nodeMeta && (nodeMeta.groupName || nodeMeta.group)) || (fnMeta && fnMeta.group) || "",
+        };
+        if (typeof updateAgentContextChip === "function") updateAgentContextChip(uiState);
+      }
+      if (!card.classList.contains("group-superblock")) {
+        const isOpen = card.classList.toggle("expanded");
+        const ch = card.querySelector(".exp-chevron");
+        if (ch) ch.textContent = isOpen ? "collapse" : (card.classList.contains("store") ? "inspect" : "expand");
+        const boxes = reflowBlockPositions(uiState);
+        drawSignalWires(uiState, boxes);
+      }
     } else {
       saveNodeOffsets(uiState);
     }
@@ -168,6 +186,35 @@ function buildBlockCards(uiState, graph, layoutCols) {
   });
 
   graph.nodes.forEach((n) => {
+    // Collapsed @group superblock: dense block showing member count + aggregated inputs/outputs; click to expand into member blocks
+    if (n.kind === "group") {
+      const card = document.createElement("div");
+      card.className = "block-card group-superblock";
+      card.dataset.nid = n.id;
+      card.dataset.fn = n.fn;
+      const stepHtml = n.stepOrder ? `<span class="step-badge">#${n.stepOrder}</span>` : "";
+      const memberPreview = (n.memberTitles || []).slice(0, 4).join(", ") + ((n.memberTitles || []).length > 4 ? "…" : "");
+      card.innerHTML = `
+        <div class="block-top-strip">
+          <span>${stepHtml}GROUP · ${n.memberCount} BLOCKS</span>
+          <span class="exp-chevron">expand group</span>
+        </div>
+        <div class="block-summary">
+          <div class="block-title">${escHtml(n.title)}</div>
+          <div style="font-size:10.5px;color:var(--chrome-muted);margin-top:4px;line-height:1.35;">${escHtml(memberPreview)}</div>
+        </div>`;
+      card.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const gKey = `${graph.id}::${n.groupName}`;
+        uiState.expandedGroups[gKey] = true;
+        renderGraphPipeline(uiState, graph.id);
+      });
+      attachCardInteractions(uiState, card, n.id);
+      nodeLayer.appendChild(card);
+      uiState.nodeElements[n.id] = card;
+      return;
+    }
+
     const fn = funcs[n.fn] || {};
     const isSub = Boolean(fn.isSubsystem);
     const isLib = Boolean(fn.isLibrary);
@@ -587,11 +634,20 @@ function drawSignalWires(uiState, boxes) {
       const gText = makeSvgEl("text", {
         x: gx1 + 12, y: gy1 + 16, class: "group-label", "data-group": gLabel,
         fill: dark ? "#fca5a5" : "#b91c1c", "font-size": 10.5, "font-weight": 700,
-      }, gLabel);
+        style: items.length >= 2 ? "cursor:pointer;" : "",
+      }, items.length >= 2 ? `${gLabel}  [collapse]` : gLabel);
       const enterGroup = () => setHoverFocus(uiState, `__group__:${gLabel}`);
       const leaveGroup = () => {
         if (uiState.hoveredNodeId === `__group__:${gLabel}`) setHoverFocus(uiState, null);
       };
+      if (items.length >= 2) {
+        gText.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const gKey = `${graph.id}::${gLabel}`;
+          uiState.expandedGroups[gKey] = false;
+          renderGraphPipeline(uiState, graph.id);
+        });
+      }
       gRect.addEventListener("mouseenter", enterGroup);
       gRect.addEventListener("mouseleave", leaveGroup);
       gText.addEventListener("mouseenter", enterGroup);
@@ -1012,6 +1068,94 @@ function drawSignalWires(uiState, boxes) {
   return wireCount;
 }
 
+// @desc Projects a raw graph by folding any unexpanded @group (>=2 blocks) into a single dense superblock with aggregated external inputs, outputs, and Global State edges.
+// @in uiState: Object - Shared IDE state
+// @in rawGraph: Object - Unfolded graph from analyzer.py
+// @out projected: Object - Display graph with collapsed group superblocks
+// @group Renderer | Pipeline
+function projectCollapsedGroups(uiState, rawGraph) {
+  const byGroup = new Map();
+  (rawGraph.nodes || []).forEach((n) => {
+    if (!n.group) return;
+    if (!byGroup.has(n.group)) byGroup.set(n.group, []);
+    byGroup.get(n.group).push(n);
+  });
+  const collapsedGroups = new Set();
+  byGroup.forEach((members, gName) => {
+    const gKey = `${rawGraph.id}::${gName}`;
+    if (members.length >= 2 && !uiState.expandedGroups[gKey]) {
+      collapsedGroups.add(gName);
+    }
+  });
+  if (collapsedGroups.size === 0) return rawGraph;
+
+  const idMap = {};
+  const newNodes = [];
+  const emittedGroups = new Set();
+  (rawGraph.nodes || []).forEach((n) => {
+    if (n.group && collapsedGroups.has(n.group)) {
+      const gid = `grp_${n.group.replace(/[^A-Za-z0-9_]+/g, "_")}`;
+      idMap[n.id] = gid;
+      if (!emittedGroups.has(n.group)) {
+        emittedGroups.add(n.group);
+        const members = byGroup.get(n.group);
+        newNodes.push({
+          id: gid,
+          fn: gid,
+          kind: "group",
+          groupName: n.group,
+          title: n.group,
+          memberCount: members.length,
+          memberTitles: members.map((m) => m.title),
+          file: members[0].file || "",
+          group: null,
+          color: members[0].color || "red",
+          triggers: [],
+          guard: "",
+          isError: false,
+          inLoop: members.some((m) => m.inLoop),
+          loopHeader: (members.find((m) => m.loopHeader) || {}).loopHeader || "",
+          stepOrder: Math.min(...members.map((m) => m.stepOrder || 999)),
+        });
+      }
+    } else {
+      idMap[n.id] = n.id;
+      newNodes.push(n);
+    }
+  });
+
+  const remap = (id) => idMap[id] || id;
+  const newEdges = [];
+  const seenE = new Set();
+  (rawGraph.edges || []).forEach((e) => {
+    const f = remap(e.from);
+    const t = remap(e.to);
+    if (f === t && !e.feedback) return; // hide internal wires inside collapsed group
+    const key = `${f}|${t}|${e.label}|${e.storeRole || ""}|${e.enableEdge ? 1 : 0}`;
+    if (seenE.has(key)) return;
+    seenE.add(key);
+    newEdges.push({ ...e, from: f, to: t });
+  });
+
+  const newEnvs = [];
+  const seenEnv = new Set();
+  (rawGraph.envInputs || []).forEach((ev) => {
+    const t = remap(ev.to);
+    const key = `${t}|${ev.label}`;
+    if (!seenEnv.has(key)) { seenEnv.add(key); newEnvs.push({ ...ev, to: t }); }
+  });
+
+  const newOuts = [];
+  const seenOut = new Set();
+  (rawGraph.finalOutputs || []).forEach((o) => {
+    const f = remap(o.from);
+    const key = `${f}|${o.label}`;
+    if (!seenOut.has(key)) { seenOut.add(key); newOuts.push({ ...o, from: f }); }
+  });
+
+  return { ...rawGraph, nodes: newNodes, edges: newEdges, envInputs: newEnvs, finalOutputs: newOuts };
+}
+
 // @desc Orchestrates the 5-stage graph render pipeline: computeTopologicalCols -> buildBlockCards -> reflowBlockPositions -> drawSignalWires -> renderMinimap.
 // @in uiState: Object - Shared IDE state
 // @in graphId: string - Function/subsystem ID to render
@@ -1039,7 +1183,8 @@ function renderGraphPipeline(uiState, graphId) {
     document.getElementById("nodeLayer").innerHTML = `<div style="padding:30px;color:var(--chrome-muted);">No multi-block dataflow graph found for this scope.</div>`;
     return 0;
   }
-  const graph = uiState.currentAnalysis.graphs[graphId];
+  const rawGraph = uiState.currentAnalysis.graphs[graphId];
+  const graph = projectCollapsedGroups(uiState, rawGraph);
   uiState.currentGraph = graph;
   const forwardEdges = graph.edges.filter((e) => !e.feedback && !e.storeRole && !e.enableEdge);
   let layoutCols;

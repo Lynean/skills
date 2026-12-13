@@ -27,6 +27,8 @@ function createUiState() {
     panX: 0,
     panY: 0,
     viewMode: "dataflow",
+    expandedGroups: {},
+    selectedBlockContext: null,
     openEditorTabs: [],
     activeEditorPath: null,
     langPacksByExt: {},

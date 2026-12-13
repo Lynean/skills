@@ -16,4 +16,4 @@ A visual-first, AST auto-wired dataflow IDE & 2-agent skill where code renders a
 .\blockide\start_blockide.bat C:\path\to\your\project
 ```
 
-See [`blockide/SKILL.md`](./blockide/SKILL.md) for the full 2-agent protocol, comment metadata spec, `.blockide.json` multi-project workspaces, and declarative language packs (`ide/languages/*.json`).
+See [`blockide/README.md`](./blockide/README.md) for a full feature walkthrough with screenshots, and [`blockide/SKILL.md`](./blockide/SKILL.md) for the 2-agent protocol, comment metadata spec, `.blockide.json` multi-project workspaces, and declarative language packs (`ide/languages/*.json`).

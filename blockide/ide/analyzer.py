@@ -9,10 +9,13 @@ Zero hardcoded project variable names, schemas, or library docs:
 - External Python library docstrings are resolved dynamically via inspect.getdoc().
 """
 import ast
+import builtins
 import importlib
 import inspect
+import io
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -316,6 +319,162 @@ def _py_first_docline(node: ast.AST) -> str:
     return first[:180] + ("..." if len(first) > 180 else "")
 
 
+# `x.append()` on an untyped `x` is far more likely a builtin container, string or file than a project class
+_PY_BUILTIN_METHODS = frozenset(
+    m for t in (dict, list, set, str, bytes, bytearray, tuple, io.TextIOWrapper, io.BufferedRandom) for m in dir(t)
+)
+_PY_TRY_NODES = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+
+
+def _py_scope_bindings(body: list[ast.stmt]) -> tuple[list[ast.AST], set[str]]:
+    """Import statements and other names bound directly in one scope (nested scopes excluded)."""
+    imports: list[ast.AST] = []
+    names: set[str] = set()
+    outer_names: set[str] = set()
+    stack: list[ast.AST] = list(body)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            imports.append(n)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(n.name)
+        elif not isinstance(n, ast.Lambda):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                names.add(n.id)
+            elif isinstance(n, ast.ExceptHandler) and n.name:
+                names.add(n.name)
+            elif isinstance(n, (ast.Global, ast.Nonlocal)):
+                outer_names.update(n.names)
+            stack.extend(ast.iter_child_nodes(n))
+    return imports, names - outer_names
+
+
+class _PySymbols:
+    """Resolves a Python name the way the file using it would.
+
+    Block ids are display names and gain a file prefix when two files define the same name,
+    so a call is resolved to its defining file first and only then mapped to a block id.
+    """
+
+    def __init__(self) -> None:
+        self.func_ids: dict[tuple[str, str], str] = {}  # (file, function or class) -> block id
+        self.method_ids: dict[tuple[str, str, str], str] = {}  # (file, class, method) -> block id
+        self.defs: dict[str, set[str]] = {}  # file -> top-level functions and classes
+        self.bound: dict[str, set[str]] = {}  # file -> every name bound at module level, imports excluded
+        self.imports: dict[str, dict[str, tuple[int, str, str]]] = {}  # file -> name -> (level, module, attr)
+        self.stars: dict[str, list[tuple[int, str]]] = {}
+        self._def_files: dict[str, list[str]] = {}
+        self._modules: dict[tuple[str, ...], str] = {}
+        self._by_leaf: dict[str, list[tuple[str, ...]]] = {}
+        self._dirs: dict[str, tuple[str, ...]] = {}
+        self._packages: set[tuple[str, ...]] = set()
+
+    def add_file(self, fkey: str, tree: ast.Module) -> None:
+        parts = tuple(x for x in re.split(r"[\\/]+", re.sub(r"\.pyi?$", "", fkey)) if x and x != ".")
+        self._dirs[fkey] = parts[:-1]
+        if parts and parts[-1] == "__init__":
+            parts = parts[:-1]
+            self._packages.add(parts)
+        self._modules[parts] = fkey
+        if parts:
+            self._by_leaf.setdefault(parts[-1], []).append(parts)
+        self.defs[fkey] = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        for name in self.defs[fkey]:
+            self._def_files.setdefault(name, []).append(fkey)
+        import_nodes, self.bound[fkey] = _py_scope_bindings(tree.body)
+        self.imports[fkey], self.stars[fkey] = self.read_imports(import_nodes)
+
+    @staticmethod
+    def read_imports(nodes: list[ast.AST]) -> tuple[dict[str, tuple[int, str, str]], list[tuple[int, str]]]:
+        named: dict[str, tuple[int, str, str]] = {}
+        stars: list[tuple[int, str]] = []
+        for n in nodes:
+            for a in n.names:
+                if isinstance(n, ast.Import):
+                    top = a.name.split(".")[0]
+                    named[a.asname or top] = (0, a.name if a.asname else top, "")
+                elif a.name == "*":
+                    stars.append((n.level, n.module or ""))
+                else:
+                    named[a.asname or a.name] = (n.level, n.module or "", a.name)
+        return named, stars
+
+    def find_module(self, fkey: str, level: int, module: str) -> str | None:
+        mod = tuple(x for x in module.split(".") if x)
+        here = self._dirs.get(fkey, ())
+        if level:
+            up = level - 1
+            return self._modules.get(here[: len(here) - up] + mod) if up <= len(here) else None
+        if not mod:
+            return None
+        best: tuple[str, ...] | None = None
+        for parts in self._by_leaf.get(mod[-1], []):
+            if len(parts) < len(mod):
+                # Paths given relative to the package itself: `pkg.config` arrives as `config.py`
+                fits = mod[-len(parts):] == parts
+            else:
+                root = parts[: len(parts) - len(mod)]
+                fits = parts[len(root):] == mod and here[: len(root)] == root
+                if fits and root in self._packages:
+                    # A package directory is not an import root, except for script-style siblings
+                    fits = root == here and mod[0] not in sys.stdlib_module_names
+            if fits and (best is None or len(parts) > len(best)):
+                best = parts
+        return self._modules[best] if best is not None else None
+
+    def _unique(self, name: str) -> tuple[str, str] | None:
+        owners = self._def_files.get(name, [])
+        return (owners[0], name) if len(owners) == 1 else None
+
+    def follow_import(self, fkey: str, target: tuple[int, str, str], seen: frozenset = frozenset()) -> tuple[str, str] | None:
+        """(file, name) for an imported symbol, (file, "") for a module, None when external or unknown."""
+        level, module, attr = target
+        src = self.find_module(fkey, level, module)
+        if not attr:
+            return (src, "") if src else None
+        if src and (src, attr) not in seen:
+            if attr in self.defs[src]:
+                return src, attr
+            seen = seen | {(src, attr)}
+            if attr in self.imports[src]:
+                return self.follow_import(src, self.imports[src][attr], seen)
+            for star_level, star_module in self.stars[src]:
+                hit = self.follow_import(src, (star_level, star_module, attr), seen)
+                if hit:
+                    return hit
+        sub = self.find_module(fkey, level, f"{module}.{attr}" if module else attr)
+        if sub:
+            return sub, ""
+        # Our module, but the name is built dynamically (lazy facade): accept only an unambiguous owner
+        return self._unique(attr) if src and attr not in self.bound[src] else None
+
+    def module_attr(self, fkey: str, attr: str) -> tuple[str, str] | None:
+        """`module.attr`, following re-exports but never guessing."""
+        if attr in self.defs[fkey]:
+            return fkey, attr
+        target = self.imports[fkey].get(attr)
+        return self.follow_import(fkey, target) if target else None
+
+    def resolve(
+        self, fkey: str, name: str, local_imports: dict[str, tuple[int, str, str]], local_names: set[str]
+    ) -> tuple[str, str] | None:
+        if name in local_imports:
+            return self.follow_import(fkey, local_imports[name])
+        if name in local_names:
+            return None
+        if name in self.defs.get(fkey, ()):
+            return fkey, name
+        if name in self.imports.get(fkey, {}):
+            return self.follow_import(fkey, self.imports[fkey][name])
+        if name in self.bound.get(fkey, ()):
+            return None
+        for level, module in self.stars.get(fkey, []):
+            hit = self.follow_import(fkey, (level, module, name))
+            if hit:
+                return hit
+        return None if hasattr(builtins, name) else self._unique(name)
+
+
 def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
     funcs: dict[str, dict[str, Any]] = {}
     ast_nodes: dict[str, ast.FunctionDef] = {}
@@ -325,6 +484,8 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
     import_aliases: dict[str, str] = {}
     class_attrs: dict[str, dict[str, str]] = {}
     class_methods: dict[str, str] = {}
+    symbols = _PySymbols()
+    class_attrs_by_file: dict[tuple[str, str], dict[str, str]] = {}
     var_class_types: dict[str, str] = {}  # var_name -> ClassName (inferred from ClassName() or type hint)
 
     def _unique_fn_id(base_id: str, fpath: str, fname_short: str) -> str:
@@ -348,6 +509,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             tree = ast.parse(src, filename=f["name"])
         except SyntaxError:
             continue
+        symbols.add_file(fkey, tree)
         for node in tree.body:
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -413,7 +575,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 cls_meta = _extract_leading_meta(lines, _py_anchor_line(node), "python")
                 if not cls_meta["desc"]:
                     cls_meta["desc"] = _py_first_docline(node)
-                class_attrs[cls_name] = {}
+                class_attrs[cls_name] = class_attrs_by_file[(fkey, cls_name)] = {}
                 for item in node.body:
                     if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
                         val_s = ast.unparse(item.value) if (item.value is not None and hasattr(ast, "unparse")) else (
@@ -477,6 +639,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             ast_nodes[cid_cls] = item
                             py_bodies[cid_cls] = code_str
                             class_methods[cid_cls] = cls_name
+                            symbols.func_ids[(fkey, cls_name)] = cid_cls
                         else:
                             qname = _unique_fn_id(f"{cls_name}.{item.name}", f.get("path", ""), f["name"])
                             meta = _extract_leading_meta(lines, _py_anchor_line(item), "python")
@@ -509,6 +672,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             ast_nodes[qname] = item
                             py_bodies[qname] = code_str
                             class_methods[qname] = cls_name
+                            symbols.method_ids[(fkey, cls_name, item.name)] = qname
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 meta = _extract_leading_meta(lines, _py_anchor_line(node), "python")
                 if not meta["desc"]:
@@ -553,6 +717,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 }
                 ast_nodes[fid] = node
                 py_bodies[fid] = code_str
+                symbols.func_ids[(fkey, node.name)] = fid
 
     known = set(funcs.keys())
     methods_by_attr: dict[str, list[str]] = {}
@@ -592,43 +757,70 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
         cur_cls = class_methods.get(fname)
         param_types = funcs[fname].get("paramTypes", {})
 
-        def resolve_callee(call_node: ast.Call) -> tuple[str | None, list[str]]:
+        fn_fkey = funcs[fname].get("filePath") or funcs[fname].get("file", "")
+        local_import_nodes, local_names = _py_scope_bindings(fnode.body)
+        local_imports, _ = symbols.read_imports(local_import_nodes)
+        if isinstance(fnode, ast.If):
+            local_names = set()  # `if __name__ == "__main__":` runs in module scope
+        else:
+            local_names |= {a.arg for a in ast.walk(fnode.args) if isinstance(a, ast.arg)}
+
+        def _block_id(hit: tuple[str, str] | None, method: str = "") -> str | None:
+            if not hit:
+                return None
+            bid = symbols.method_ids.get((*hit, method)) if method else symbols.func_ids.get(hit)
+            return bid if bid != fname else None
+
+        def _class_of(cls_name: str) -> tuple[str, str] | None:
+            return symbols.resolve(fn_fkey, cls_name, local_imports, set())
+
+        def resolve_callee(call_node: ast.Call, exact: bool = False) -> tuple[str | None, list[str]]:
+            """Block called by `call_node`. `exact` leaves out library blocks and untyped-receiver guesses."""
             fexpr = call_node.func
             if isinstance(fexpr, ast.Name):
-                if fexpr.id in known and fexpr.id != fname:
-                    return fexpr.id, funcs[fexpr.id]["params"]
-                if fexpr.id in param_types:
-                    cls_t = param_types[fexpr.id]
-                    fwd_id = f"{cls_t}.forward"
-                    if fwd_id in known:
-                        return fwd_id, funcs[fwd_id]["params"]
+                target = _block_id(symbols.resolve(fn_fkey, fexpr.id, local_imports, local_names))
+                if not target and fexpr.id in param_types:
+                    target = _block_id(_class_of(param_types[fexpr.id]), "forward")
+                if target:
+                    return target, funcs[target]["params"]
             elif isinstance(fexpr, ast.Attribute):
                 if isinstance(fexpr.value, ast.Name) and fexpr.value.id != "self":
                     vname = fexpr.value.id
-                    cls_t = param_types.get(vname) or var_class_types.get(vname)
-                    if cls_t:
-                        qmethod = f"{cls_t}.{fexpr.attr}"
-                        if qmethod in known and qmethod != fname:
-                            return qmethod, funcs[qmethod]["params"]
+                    target = None
+                    if cur_cls and vname == "cls":
+                        target = _block_id((fn_fkey, cur_cls), fexpr.attr)
+                    cls_t = param_types.get(vname) or ("" if exact else var_class_types.get(vname))
+                    if not target and cls_t:
+                        target = _block_id(_class_of(cls_t), fexpr.attr)
+                    if not target:
+                        owner = symbols.resolve(fn_fkey, vname, local_imports, local_names)
+                        if owner and owner[1]:  # ClassName.method()
+                            target = _block_id(owner, fexpr.attr)
+                        elif owner:  # module.func()
+                            target = _block_id(symbols.module_attr(owner[0], fexpr.attr))
+                    if target:
+                        return target, funcs[target]["params"]
+                    is_import = vname in local_imports or (vname not in local_names and vname in symbols.imports.get(fn_fkey, {}))
                     # Fallback: if attr matches a unique class method in `known` (O(1) lookup via methods_by_attr)
-                    cands = methods_by_attr.get(fexpr.attr)
+                    cands = None if (exact or is_import or fexpr.attr in _PY_BUILTIN_METHODS) else methods_by_attr.get(fexpr.attr)
                     if cands and len(cands) == 1 and cands[0] != fname:
                         return cands[0], funcs[cands[0]]["params"]
                 if cur_cls and isinstance(fexpr.value, ast.Name) and fexpr.value.id == "self":
                     attr = fexpr.attr
-                    qmethod = f"{cur_cls}.{attr}"
-                    if qmethod in known and qmethod != fname:
-                        return qmethod, funcs[qmethod]["params"]
-                    init_expr = class_attrs.get(cur_cls, {}).get(attr, "")
+                    target = _block_id((fn_fkey, cur_cls), attr)
+                    if target:
+                        return target, funcs[target]["params"]
+                    init_expr = class_attrs_by_file.get((fn_fkey, cur_cls), {}).get(attr, "")
                     if init_expr:
                         # First check if `self.<attr>` is an instance of a local class defined in this project (e.g. `self.encoder = BitConvEncoder(...)`)
                         m_local = re.match(r"^([A-Za-z_]\w*)\s*\(", init_expr)
                         if m_local:
-                            local_fwd = f"{m_local.group(1)}.forward"
-                            if local_fwd in known and local_fwd != fname:
-                                return local_fwd, funcs[local_fwd]["params"]
-                            if m_local.group(1) in known and m_local.group(1) != fname:
-                                return m_local.group(1), funcs[m_local.group(1)]["params"]
+                            hit = symbols.resolve(fn_fkey, m_local.group(1), {}, set())
+                            target = _block_id(hit, "forward") or _block_id(hit)
+                            if target:
+                                return target, funcs[target]["params"]
+                        if exact:
+                            return None, []
                         m_cls = re.match(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)", init_expr)
                         pkg_alias = m_cls.group(1) if m_cls else "self"
                         short_type = m_cls.group(2) if m_cls else "Layer"
@@ -643,7 +835,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             call_node.lineno,
                         )
                         return lib_id, ["x"]
-                elif cur_cls and isinstance(fexpr.value, ast.Name) and fexpr.value.id in import_aliases:
+                elif not exact and cur_cls and isinstance(fexpr.value, ast.Name) and fexpr.value.id in import_aliases:
                     alias = fexpr.value.id
                     pkg = import_aliases[alias]
                     full_call = f"{alias}.{fexpr.attr}"
@@ -712,27 +904,19 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             ):
                 recv_root, recv_lbl = _resolve_py_alias(call_node.func.value.id, call_node.func.value.id)
                 args.append((recv_root, recv_lbl, "self"))
-            for a_idx, a in enumerate(call_node.args):
-                pname = cparams[a_idx] if a_idx < len(cparams) else f"arg{a_idx}"
-                if isinstance(a, ast.Call):
-                    inner_callee, _ = resolve_callee(a)
-                    if inner_callee:
-                        tmp_var = f"_chain_{len(calls)}"
-                        _record_py_call(a, [tmp_var], inside_loop, guard=guard, is_err=is_err, loop_hdr=loop_hdr)
-                        args.append((tmp_var, tmp_var, pname))
-                        continue
+            ctx = {"guard": guard, "guard_root": guard_root, "is_err": is_err, "loop_hdr": loop_hdr}
+            _record_expr_calls(call_node.func, [], inside_loop, **ctx)  # receiver chain: `self.a().b()`
+            passed = [(a, cparams[i] if i < len(cparams) else f"arg{i}") for i, a in enumerate(call_node.args)]
+            passed += [(kw.value, kw.arg or "") for kw in call_node.keywords]
+            for a, pname in passed:
+                tmp_var = f"_chain_{len(calls)}"
+                direct = isinstance(a, ast.Call) and bool(resolve_callee(a)[0])
+                if _record_expr_calls(a, [tmp_var], inside_loop, allow_lib=direct, **ctx) and any(tmp_var in c["outs"] for c in calls):
+                    args.append((tmp_var, tmp_var, pname))
+                    continue
                 root, label = _py_expr_label(a)
                 if root:
                     root, label = _resolve_py_alias(root, label)
-                if not root and label:
-                    args.append(("__const__", label, pname))
-                elif root:
-                    args.append((root, label, pname))
-            for kw in call_node.keywords:
-                root, label = _py_expr_label(kw.value)
-                if root:
-                    root, label = _resolve_py_alias(root, label)
-                pname = kw.arg or ""
                 if not root and label:
                     args.append(("__const__", label, pname))
                 elif root:
@@ -744,6 +928,44 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 "inLoop": inside_loop, "loopHeader": loop_hdr, "guard": guard, "guardRoot": guard_root, "isError": is_err,
                 "lineno": getattr(call_node, "lineno", 0),
             })
+            return True
+
+        def _outer_calls(expr: ast.AST, primary: ast.Call | None) -> list[tuple[ast.Call, list[str], bool]]:
+            """Outermost project calls in source order, as (call, walrus targets, inside a lambda)."""
+            found: list[tuple[ast.Call, list[str], bool]] = []
+            stack: list[tuple[ast.AST, list[str], bool]] = [(expr, [], False)]
+            while stack:
+                n, names, in_lambda = stack.pop()
+                if isinstance(n, ast.Call) and (n is primary or resolve_callee(n, exact=True)[0]):
+                    found.append((n, names, in_lambda))
+                    continue
+                if isinstance(n, ast.NamedExpr):
+                    names = [n.target.id]
+                elif not isinstance(n, ast.Await):
+                    names = []
+                in_lambda = in_lambda or isinstance(n, ast.Lambda)
+                stack.extend((ch, names, in_lambda) for ch in reversed(list(ast.iter_child_nodes(n))))
+            return found
+
+        def _record_expr_calls(
+            expr: ast.AST | None, outs: list[str], inside_loop: bool, guard: str = "", guard_root: str = "", is_err: bool = False,
+            loop_hdr: str = "", inline_buf: list[ast.stmt] | None = None, allow_lib: bool = False,
+        ) -> bool:
+            """Records every project call in an expression; `outs` goes to the first one that runs right here."""
+            if expr is None:
+                return False
+            primary: ast.Call | None = None
+            if allow_lib:
+                primary = next((n for n in ast.walk(expr) if isinstance(n, ast.Call) and resolve_callee(n)[0]), None)
+            found = _outer_calls(expr, primary)
+            if not found:
+                return False
+            if inline_buf is not None:
+                _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+            owner = primary or next((c for c, _, in_lambda in found if not in_lambda), None)
+            for c, walrus, _ in found:
+                c_outs = (list(outs) if c is owner else []) + walrus
+                _record_py_call(c, c_outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
             return True
 
         inline_step_counter = 0
@@ -845,8 +1067,9 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
 
         def walk_stmts(stmts: list[ast.stmt], inside_loop: bool = False, guard: str = "", guard_root: str = "", is_err: bool = False, loop_hdr: str = ""):
             inline_buf: list[ast.stmt] = []
+            ctx = {"guard": guard, "guard_root": guard_root, "is_err": is_err, "loop_hdr": loop_hdr}
             for st in stmts:
-                if isinstance(st, ast.For):
+                if isinstance(st, (ast.For, ast.AsyncFor)):
                     _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
                     tgt_s = ast.unparse(st.target) if hasattr(ast, "unparse") else "item"
                     iter_s = ast.unparse(st.iter) if hasattr(ast, "unparse") else "items"
@@ -854,10 +1077,10 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     if len(next_lh) > 44:
                         next_lh = next_lh[:42] + "…"
                     # Capture calls in `for x in fn(...):` and alias loop target to iterable root
-                    if isinstance(st.iter, ast.Call):
-                        iter_outs = [st.target.id] if isinstance(st.target, ast.Name) else []
-                        _record_py_call(st.iter, iter_outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
-                    else:
+                    iter_outs = [st.target.id] if isinstance(st.target, ast.Name) else []
+                    direct = isinstance(st.iter, ast.Call) and bool(resolve_callee(st.iter)[0])
+                    iter_recorded = _record_expr_calls(st.iter, iter_outs, inside_loop, allow_lib=direct, **ctx)
+                    if not iter_recorded and not isinstance(st.iter, ast.Call):
                         # Handle `for block in self.blocks:` where `self.blocks = nn.ModuleList([TransformerBlock(...) for ...])`
                         if (
                             cur_cls
@@ -866,7 +1089,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             and isinstance(st.iter.value, ast.Name)
                             and st.iter.value.id == "self"
                         ):
-                            init_e = class_attrs.get(cur_cls, {}).get(st.iter.attr, "")
+                            init_e = class_attrs_by_file.get((fn_fkey, cur_cls), {}).get(st.iter.attr, "")
                             for cname_cand in class_attrs:
                                 if re.search(rf"\b{re.escape(cname_cand)}\s*\(", init_e):
                                     param_types[st.target.id] = cname_cand
@@ -880,15 +1103,21 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                                     if isinstance(elt, ast.Name) and elt.id != it_root:
                                         py_aliases[elt.id] = (it_root, it_lbl)
                     walk_stmts(st.body, inside_loop=True, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=next_lh)
+                    walk_stmts(st.orelse, inside_loop=inside_loop, **ctx)
                 elif isinstance(st, ast.While):
                     _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
                     test_s = ast.unparse(st.test) if hasattr(ast, "unparse") else "cond"
                     next_lh = f"while {test_s}"
                     if len(next_lh) > 44:
                         next_lh = next_lh[:42] + "…"
+                    _record_expr_calls(st.test, [], True, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=next_lh)
                     walk_stmts(st.body, inside_loop=True, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=next_lh)
-                elif isinstance(st, ast.With):
+                    walk_stmts(st.orelse, inside_loop=inside_loop, **ctx)
+                elif isinstance(st, (ast.With, ast.AsyncWith)):
                     _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                    for w_item in st.items:
+                        w_outs = [w_item.optional_vars.id] if isinstance(w_item.optional_vars, ast.Name) else []
+                        _record_expr_calls(w_item.context_expr, w_outs, inside_loop, **ctx)
                     walk_stmts(st.body, inside_loop=inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
                 elif isinstance(st, ast.If):
                     _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
@@ -912,15 +1141,39 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     g_root = m_gr.group(1) if m_gr else ""
                     if g_root in py_aliases:
                         g_root = py_aliases[g_root][0]
+                    # A condition that is itself a project call drives the Enable wire of its branches
+                    cond = st.test
+                    while isinstance(cond, ast.Await) or (isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not)):
+                        cond = cond.value if isinstance(cond, ast.Await) else cond.operand
+                    cond_outs: list[str] = []
+                    if isinstance(cond, ast.Call) and resolve_callee(cond, exact=True)[0]:
+                        g_root = f"_cond_{st.lineno}_{st.col_offset}"
+                        cond_outs = [g_root]
+                    _record_expr_calls(st.test, cond_outs, inside_loop, **ctx)
                     walk_stmts(st.body, inside_loop=inside_loop, guard=guard_lbl, guard_root=g_root, is_err=is_err, loop_hdr=loop_hdr)
                     if st.orelse:
                         walk_stmts(st.orelse, inside_loop=inside_loop, guard="else", guard_root=g_root, is_err=is_err, loop_hdr=loop_hdr)
-                elif isinstance(st, ast.Try):
+                elif isinstance(st, ast.Match):
+                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
+                    _record_expr_calls(st.subject, [], inside_loop, **ctx)
+                    subj_root = _py_expr_label(st.subject)[0]
+                    if subj_root in py_aliases:
+                        subj_root = py_aliases[subj_root][0]
+                    for case in st.cases:
+                        case_lbl = f"case {ast.unparse(case.pattern)}"
+                        if len(case_lbl) > 39:
+                            case_lbl = case_lbl[:37] + "…"
+                        _record_expr_calls(case.guard, [], inside_loop, **ctx)
+                        walk_stmts(case.body, inside_loop=inside_loop, guard=case_lbl, guard_root=subj_root, is_err=is_err, loop_hdr=loop_hdr)
+                elif isinstance(st, _PY_TRY_NODES):
                     _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
                     walk_stmts(st.body, inside_loop=inside_loop, guard=guard, is_err=False, loop_hdr=loop_hdr)
                     for h in st.handlers:
                         exc_name = ast.unparse(h.type) if (h.type and hasattr(ast, "unparse")) else "error"
+                        _record_expr_calls(h.type, [], inside_loop, **ctx)
                         walk_stmts(h.body, inside_loop=inside_loop, guard=f"on {exc_name}", is_err=True, loop_hdr=loop_hdr)
+                    walk_stmts(st.orelse, inside_loop=inside_loop, **ctx)
+                    walk_stmts(st.finalbody, inside_loop=inside_loop, **ctx)
                 elif isinstance(st, (ast.Assign, ast.AnnAssign)) and st.value is not None:
                     targets = st.targets if isinstance(st, ast.Assign) else [st.target]
                     outs: list[str] = []
@@ -931,20 +1184,10 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             outs.append(t.attr)
                         elif isinstance(t, (ast.Tuple, ast.List)):
                             outs.extend(e.id for e in t.elts if isinstance(e, ast.Name))
-                    recorded = False
-                    if isinstance(st.value, ast.Call):
-                        if resolve_callee(st.value)[0]:
-                            _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
-                        recorded = _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
-                    if not recorded:
-                        # Catch known calls wrapped inside container expressions (e.g. `nn.ModuleList([TransformerBlock(...) for ...])`)
-                        for sub_c in ast.walk(st.value):
-                            if isinstance(sub_c, ast.Call) and sub_c is not st.value:
-                                if resolve_callee(sub_c)[0]:
-                                    _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
-                                if _record_py_call(sub_c, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr):
-                                    recorded = True
-                                    break
+                    for t in targets:
+                        _record_expr_calls(t, [], inside_loop, inline_buf=inline_buf, **ctx)
+                    # Also catches calls wrapped in containers (e.g. `nn.ModuleList([TransformerBlock(...) for ...])`)
+                    recorded = _record_expr_calls(st.value, outs, inside_loop, inline_buf=inline_buf, allow_lib=True, **ctx)
                     if not recorded:
                         # Track simple dict/attr unpacking aliases without creating noisy boxes; buffer real inline work
                         src_root, src_lbl = _extract_rhs_source(st.value)
@@ -956,28 +1199,24 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                         if not is_simple_alias:
                             inline_buf.append(st)
                 elif isinstance(st, ast.AugAssign):
-                    if isinstance(st.value, ast.Call) and resolve_callee(st.value)[0]:
-                        _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
-                        outs = [st.target.id] if isinstance(st.target, ast.Name) else []
-                        _record_py_call(st.value, outs, inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
-                    else:
+                    outs = [st.target.id] if isinstance(st.target, ast.Name) else []
+                    direct = isinstance(st.value, ast.Call) and bool(resolve_callee(st.value)[0])
+                    _record_expr_calls(st.target, [], inside_loop, inline_buf=inline_buf, **ctx)
+                    if not _record_expr_calls(st.value, outs, inside_loop, inline_buf=inline_buf, allow_lib=direct, **ctx):
                         inline_buf.append(st)
                 elif isinstance(st, (ast.Assert, ast.Raise)):
+                    _record_expr_calls(st, [], inside_loop, inline_buf=inline_buf, **ctx)
                     inline_buf.append(st)
                 elif isinstance(st, ast.Return) and st.value is not None:
-                    if isinstance(st.value, ast.Call) and resolve_callee(st.value)[0]:
-                        _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
-                        _record_py_call(st.value, ["return"], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
-                    elif not isinstance(st.value, (ast.Name, ast.Constant)):
-                        inline_buf.append(st)
-                elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
-                    if resolve_callee(st.value)[0]:
-                        _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
-                        _record_py_call(st.value, [], inside_loop, guard=guard, guard_root=guard_root, is_err=is_err, loop_hdr=loop_hdr)
-                    else:
-                        # Skip bare `super().__init__()`
-                        call_src = ast.unparse(st.value) if hasattr(ast, "unparse") else ""
-                        if not call_src.startswith("super()"):
+                    direct = isinstance(st.value, ast.Call) and bool(resolve_callee(st.value)[0])
+                    if not _record_expr_calls(st.value, ["return"], inside_loop, inline_buf=inline_buf, allow_lib=direct, **ctx):
+                        if not isinstance(st.value, (ast.Name, ast.Constant)):
+                            inline_buf.append(st)
+                elif isinstance(st, ast.Expr):
+                    direct = isinstance(st.value, ast.Call) and bool(resolve_callee(st.value)[0])
+                    if not _record_expr_calls(st.value, [], inside_loop, inline_buf=inline_buf, allow_lib=direct, **ctx):
+                        # Skip docstrings, bare yields and `super().__init__()`
+                        if isinstance(st.value, (ast.Call, ast.Await)) and not ast.unparse(st.value).startswith("super()"):
                             inline_buf.append(st)
             _flush_py_inline(inline_buf, inside_loop, guard, guard_root, is_err, loop_hdr)
 
@@ -1642,6 +1881,38 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
         r")"
     )
 
+    # Precompute JS/C module globals and JS mutating-param functions ONCE (O(N) instead of O(F * corpus_size))
+    pre_globals: dict[str, Any] = {}
+    if lang == "javascript":
+        js_obj_g: list[str] = []
+        for gm in re.finditer(r"^(?:export\s+)?(?:const|let|var)\s+([a-z][A-Za-z0-9_]*)\s*=\s*\{", all_src, re.M):
+            if gm.group(1) not in js_obj_g:
+                js_obj_g.append(gm.group(1))
+        js_let_g: list[str] = []
+        for gm in re.finditer(r"^(?:export\s+)?let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(?!\{)([^;\n]+)", all_src, re.M):
+            if gm.group(1) not in js_let_g:
+                js_let_g.append(gm.group(1))
+        js_mut_p0: set[str] = set()
+        for sf, sb in bodies.items():
+            ps = funcs.get(sf, {}).get("params") or []
+            if ps:
+                p0 = _clean_param_name(ps[0], lang=lang)
+                if p0 and _js_body_mutates_param(sb, p0):
+                    js_mut_p0.add(sf)
+        pre_globals = {"js_obj": set(js_obj_g), "js_let": set(js_let_g), "js_mut_p0": js_mut_p0}
+    elif lang == "c":
+        c_g_pat = re.compile(
+            r"^(?:static\s+|extern\s+)?(?!const\b|return\b|typedef\b|struct\b|enum\b|class\b|namespace\b|using\b|#|if\b|for\b|while\b|switch\b)"
+            r"([A-Za-z_][\w:<> \t]*?(?:\s*\*+\s*|\s+))([a-z_][A-Za-z0-9_]*)(\[[^\]]+\])?\s*(?:=[^;({]+|;)",
+            re.M,
+        )
+        c_globs: dict[str, str] = {}
+        for gm in c_g_pat.finditer(all_src):
+            gn = gm.group(2).strip()
+            if gn not in funcs and gn not in c_globs:
+                c_globs[gn] = (gm.group(1).strip() + (gm.group(3) or "")).strip()
+        pre_globals = {"c_globs": c_globs}
+
     for fname, body in list(bodies.items()):
         calls: list[dict[str, Any]] = []
         local_aliases: dict[str, str] = {}
@@ -2028,7 +2299,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
         is_endpoint = bool(re.search(r"(?:^|_)(?:onRequest(?:Get|Post|Put|Delete|Patch)?|GET|POST|PUT|DELETE|PATCH|handler)$", fname))
         is_top_main = fname in ("main", "app_main", "DOMContentLoaded", "load") or funcs[fname].get("entry") or is_endpoint
         if len(calls) >= 2 or (len(calls) == 1 and (is_top_main or not funcs.get(calls[0]["callee"], {}).get("isSynthetic"))):
-            g = _build_graph_from_calls(fname, calls, funcs, lang=lang, bodies=bodies, all_src=all_src, lang_pack=lang_pack)
+            g = _build_graph_from_calls(fname, calls, funcs, lang=lang, bodies=bodies, all_src="", lang_pack=lang_pack, pre_globals=pre_globals)
             if len(g["edges"]) >= 1 or is_top_main or len(g["nodes"]) >= 1:
                 graphs[fname] = g
 
@@ -2118,13 +2389,17 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             "finalOutputs": ep_outs,
         }
 
+    _b_upper_re = re.compile(r"\b[A-Z][A-Z0-9_]{2,}\b")
     for fn in funcs.values():
         fn["isSubsystem"] = fn["id"] in graphs
         if not fn.get("isLibrary") and brace_consts:
             btxt = fn.get("code", "")
             used_c = []
-            for cname, cval in brace_consts.items():
-                if re.search(rf"\b{re.escape(cname)}\b", btxt):
+            seen_c: set[str] = set()
+            for cname in _b_upper_re.findall(btxt):
+                if cname in brace_consts and cname not in seen_c:
+                    seen_c.add(cname)
+                    cval = brace_consts[cname]
                     short_v = cval if len(cval) <= 72 else cval[:69] + "..."
                     used_c.append({"name": cname, "value": short_v})
             if used_c:
@@ -2145,6 +2420,7 @@ def _detect_shared_stores(
     all_src: str,
     py_globals: dict[str, str] | None = None,
     lang_pack: dict[str, Any] | None = None,
+    pre_globals: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], set[str]]:
     """100% generic shared-state detection (zero hardcoded variable names):
     - C: any pointer parameter passed to >=2 blocks where >=1 block takes a non-const pointer,
@@ -2247,14 +2523,13 @@ def _detect_shared_stores(
                 reads = (root in explicit_r) or is_const or (not is_init) or (not writes)
             else:
                 writes = (root in explicit_w) or (dst_param in explicit_w) or _js_body_mutates_param(body, dst_param)
-                # Also detect JS wrapper calling a mutating sub-function with dst_param
-                if not writes and callee in funcs:
-                    for sub_fn, sub_body in bodies.items():
-                        if sub_fn != callee and re.search(rf"\b{re.escape(sub_fn)}\s*\(\s*{re.escape(dst_param)}\b", body):
-                            sub_p0 = _clean_param_name(funcs[sub_fn]["params"][0], lang=lang) if funcs[sub_fn].get("params") else ""
-                            if _js_body_mutates_param(sub_body, sub_p0):
-                                writes = True
-                                break
+                # O(1) lookup for JS wrapper calling a mutating sub-function with dst_param
+                if not writes and dst_param and pre_globals and pre_globals.get("js_mut_p0"):
+                    mut_set = pre_globals["js_mut_p0"]
+                    for called_sub in re.findall(rf"\b([A-Za-z_]\w*)\s*\(\s*{re.escape(dst_param)}\b", body):
+                        if called_sub != callee and called_sub in mut_set:
+                            writes = True
+                            break
                 reads = True
             usage.setdefault(root, []).append((idx, dst_param, reads, writes))
 
@@ -2270,83 +2545,81 @@ def _detect_shared_stores(
             }
 
     if lang == "javascript":
-        # Detect top-level JS mutable state objects (e.g. `const state = { ... }`) accessed/mutated directly as globals
-        for gm in re.finditer(r"^(?:export\s+)?(?:const|let|var)\s+([a-z][A-Za-z0-9_]*)\s*=\s*\{", all_src, re.M):
-            gname = gm.group(1)
-            if gname in stores:
-                continue
-            g_accesses = []
-            for idx, c in enumerate(calls):
-                callee = c["callee"]
-                body = bodies.get(callee, "")
-                has_dot = bool(re.search(rf"\b{re.escape(gname)}\.", body))
-                has_destr = bool(re.search(rf"=\s*{re.escape(gname)}\b", body))
-                if has_dot or has_destr:
-                    writes = _js_body_mutates_param(body, gname)
-                    reads = has_destr or bool(re.search(rf"\b{re.escape(gname)}\.[A-Za-z_]\w*(?!\s*=(?!=))", body)) or not writes
-                    g_accesses.append((idx, gname, reads, writes))
-            if any(w for _, _, _, w in g_accesses):
-                stores[gname] = {
-                    "id": f"store_{gname}",
-                    "var": gname,
-                    "title": f"Global State: {gname}",
-                    "kind": "store",
-                    "accesses": g_accesses,
-                }
-        # Also detect top-level JS mutable scalar/array module globals (e.g. `let nextId = 1;`)
-        for gm in re.finditer(r"^(?:export\s+)?let\s+([a-z][A-Za-z0-9_]*)\s*=\s*(?!\{)([^;\n]+)", all_src, re.M):
-            gname = gm.group(1)
-            if gname in stores:
-                continue
-            g_accesses = []
+        js_obj_set = (pre_globals or {}).get("js_obj") or set()
+        js_let_set = (pre_globals or {}).get("js_let") or set()
+        _id_re = re.compile(r"\b[a-z][A-Za-z0-9_]*\b")
+        if js_obj_set:
+            obj_acc: dict[str, list[tuple[int, str, bool, bool]]] = {}
             for idx, c in enumerate(calls):
                 body = bodies.get(c["callee"], "")
-                if re.search(rf"\b{re.escape(gname)}\b", body):
+                cands = set(_id_re.findall(body)) & js_obj_set
+                for gname in cands:
+                    if gname in stores:
+                        continue
+                    has_dot = bool(re.search(rf"\b{re.escape(gname)}\.", body))
+                    has_destr = bool(re.search(rf"=\s*{re.escape(gname)}\b", body))
+                    if has_dot or has_destr:
+                        writes = _js_body_mutates_param(body, gname)
+                        reads = has_destr or bool(re.search(rf"\b{re.escape(gname)}\.[A-Za-z_]\w*(?!\s*=(?!=))", body)) or not writes
+                        obj_acc.setdefault(gname, []).append((idx, gname, reads, writes))
+            for gname, g_accesses in obj_acc.items():
+                if any(w for _, _, _, w in g_accesses):
+                    stores[gname] = {
+                        "id": f"store_{gname}",
+                        "var": gname,
+                        "title": f"Global State: {gname}",
+                        "kind": "store",
+                        "accesses": g_accesses,
+                    }
+        if js_let_set:
+            let_acc: dict[str, list[tuple[int, str, bool, bool]]] = {}
+            for idx, c in enumerate(calls):
+                body = bodies.get(c["callee"], "")
+                cands = set(_id_re.findall(body)) & js_let_set
+                for gname in cands:
+                    if gname in stores:
+                        continue
                     writes = bool(re.search(rf"\b{re.escape(gname)}\s*(?:=(?!=)|\+=|-=|\+\+|--)", body))
                     reads = bool(re.search(rf"\b{re.escape(gname)}\b(?!\s*=(?!=))", body)) or not writes
-                    g_accesses.append((idx, gname, reads, writes))
-            if len(g_accesses) >= 2 and any(w for _, _, _, w in g_accesses):
-                stores[gname] = {
-                    "id": f"store_{gname}",
-                    "var": gname,
-                    "title": f"Global State: {gname}",
-                    "kind": "store",
-                    "accesses": g_accesses,
-                }
+                    let_acc.setdefault(gname, []).append((idx, gname, reads, writes))
+            for gname, g_accesses in let_acc.items():
+                if len(g_accesses) >= 2 and any(w for _, _, _, w in g_accesses):
+                    stores[gname] = {
+                        "id": f"store_{gname}",
+                        "var": gname,
+                        "title": f"Global State: {gname}",
+                        "kind": "store",
+                        "accesses": g_accesses,
+                    }
 
     if lang == "c":
-        # Detect file-scope C/C++ mutable globals (both `static` and non-static, including pointers like `State *g_ctx = nullptr;`)
-        c_global_pat = re.compile(
-            r"^(?:static\s+|extern\s+)?(?!const\b|return\b|typedef\b|struct\b|enum\b|class\b|namespace\b|using\b|#|if\b|for\b|while\b|switch\b)"
-            r"([A-Za-z_][\w:<> \t]*?(?:\s*\*+\s*|\s+))([a-z_][A-Za-z0-9_]*)(\[[^\]]+\])?\s*(?:=[^;({]+|;)",
-            re.M,
-        )
-        for gm in c_global_pat.finditer(all_src):
-            gtype = (gm.group(1).strip() + (gm.group(3) or "")).strip()
-            gname = gm.group(2).strip()
-            if gname in stores or gname in funcs:
-                continue
-            g_accesses = []
+        c_globs = (pre_globals or {}).get("c_globs") or {}
+        if c_globs:
+            _cid_re = re.compile(r"\b[a-z_][A-Za-z0-9_]*\b")
+            c_acc: dict[str, list[tuple[int, str, bool, bool]]] = {}
             for idx, c in enumerate(calls):
                 body = bodies.get(c["callee"], "")
-                if re.search(rf"\b{re.escape(gname)}\b", body):
+                cands = set(_cid_re.findall(body)) & c_globs.keys()
+                for gname in cands:
+                    if gname in stores:
+                        continue
                     writes = bool(re.search(
                         rf"(?:memset\s*\(\s*{re.escape(gname)}|\*{re.escape(gname)}\s*(?:=(?!=)|\+=|-=|\+\+|--)|\b{re.escape(gname)}(?:(?:->|\.)[A-Za-z_]\w*|\[[^\]]+\])?\s*(?:=(?!=)|\+=|-=|\|=|&=|\+\+|--))",
                         body,
                     ))
-                    # Strip LHS array/scalar/field assignment targets before checking reads so `g_ring_buf[i] = 0` is not counted as a read
                     body_no_lhs = re.sub(rf"\b{re.escape(gname)}(?:(?:->|\.)[A-Za-z_]\w*|\[[^\]]+\])?\s*=(?!=)", "", body)
                     reads = bool(re.search(rf"\b{re.escape(gname)}\b", body_no_lhs)) or not writes
-                    g_accesses.append((idx, gname, reads, writes))
-            if len(g_accesses) >= 2 and any(w for _, _, _, w in g_accesses):
-                stores[gname] = {
-                    "id": f"store_{gname}",
-                    "var": gname,
-                    "title": f"Global: {gname}",
-                    "typeHint": gtype,
-                    "kind": "store",
-                    "accesses": g_accesses,
-                }
+                    c_acc.setdefault(gname, []).append((idx, gname, reads, writes))
+            for gname, g_accesses in c_acc.items():
+                if len(g_accesses) >= 2 and any(w for _, _, _, w in g_accesses):
+                    stores[gname] = {
+                        "id": f"store_{gname}",
+                        "var": gname,
+                        "title": f"Global: {gname}",
+                        "typeHint": c_globs[gname],
+                        "kind": "store",
+                        "accesses": g_accesses,
+                    }
 
     return stores, set(stores.keys())
 
@@ -2364,6 +2637,7 @@ def _build_graph_from_calls(
     all_src: str = "",
     py_globals: dict[str, str] | None = None,
     lang_pack: dict[str, Any] | None = None,
+    pre_globals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     bodies = bodies or {}
     nodes: list[dict[str, Any]] = []
@@ -2371,7 +2645,7 @@ def _build_graph_from_calls(
     env_inputs: list[dict[str, Any]] = []
     final_outputs: list[dict[str, Any]] = []
 
-    stores_map, store_vars = _detect_shared_stores(calls, funcs, lang, bodies, all_src, py_globals=py_globals, lang_pack=lang_pack)
+    stores_map, store_vars = _detect_shared_stores(calls, funcs, lang, bodies, all_src, py_globals=py_globals, lang_pack=lang_pack, pre_globals=pre_globals)
 
     producers: dict[str, tuple[str, str]] = {}
     loop_producers: dict[str, tuple[str, str]] = {}
@@ -3243,59 +3517,108 @@ def export_skeleton_tree(
 
     files_out: dict[str, str] = {}
 
-    # 1. index.yaml
+    # Assign case-insensitively unique, Windows-safe filenames for every subsystem (`_Pool` vs `_pool` never collide)
+    sub_file_map: dict[str, str] = {}
+    used_sub_lower: set[str] = set()
+    for gid in graphs:
+        safe = re.sub(r'[<>:"/\\|?*]+', "_", gid).strip(".") or "sub"
+        cand = safe
+        n = 2
+        while cand.lower() in used_sub_lower:
+            cand = f"{safe}__{n}"
+            n += 1
+        used_sub_lower.add(cand.lower())
+        sub_file_map[gid] = f"subsystems/{cand}.yaml"
+
+    # 1. index.yaml (compact file-grouped directory for large repos >40 subsystems; full listing for <=40)
     preset_name = analysis.get("preset", "pipeline")
+    is_large = len(graphs) > 40
     idx_lines: list[str] = [
         f"project: {_yaml_scalar(project_name)}",
         f"preset: {_yaml_scalar(preset_name)}",
         f"entry: {_yaml_scalar(entry)}",
-        'nav: "Read subsystems/<name>.yaml to drill down, then read only the exact file:Lstart-Lend range."',
-        "subsystems:",
     ]
-    for gid, g in graphs.items():
-        fn_m = funcs.get(gid, {})
-        loc = _rel_loc(fn_m, base_dir)
-        desc = fn_m.get("desc") or ""
-        child_subs: list[str] = []
-        for n in g.get("nodes", []):
-            cfn = n["fn"]
-            if cfn in graphs and cfn != gid and cfn not in child_subs:
-                child_subs.append(cfn)
-        idx_lines.append(f"  {gid}:")
-        idx_lines.append(f"    loc: {_yaml_scalar(loc)}")
-        if desc:
-            idx_lines.append(f"    desc: {_yaml_scalar(desc)}")
-        if child_subs:
-            idx_lines.append(f"    children: [{', '.join(_yaml_scalar(c) for c in child_subs)}]")
-        idx_lines.append(f"    file: subsystems/{gid}.yaml")
+    if is_large:
+        idx_lines.append('nav: "Large project: read files/<module>.yaml to pick a subsystem, then subsystems/<name>.yaml, then file:Lstart-Lend."')
+        idx_lines.append(f"total_subsystems: {len(graphs)}")
+        # Group subsystems by relative source file
+        by_file: dict[str, list[str]] = {}
+        for gid in graphs:
+            fn_m = funcs.get(gid, {})
+            loc = _rel_loc(fn_m, base_dir)
+            rel_f = loc.split(":L", 1)[0] if ":L" in loc else "(virtual)"
+            by_file.setdefault(rel_f, []).append(gid)
+        idx_lines.append("files:")
+        used_mod_lower: set[str] = set()
+        for rel_f, gids in sorted(by_file.items()):
+            safe_m = re.sub(r'[^A-Za-z0-9._-]+', "_", rel_f.replace("/", "__")).strip("._") or "root"
+            cand_m = safe_m
+            n = 2
+            while cand_m.lower() in used_mod_lower:
+                cand_m = f"{safe_m}__{n}"
+                n += 1
+            used_mod_lower.add(cand_m.lower())
+            mod_rel = f"files/{cand_m}.yaml"
+            idx_lines.append(f"  {_yaml_scalar(rel_f)}:")
+            idx_lines.append(f"    subsystems: {len(gids)}")
+            idx_lines.append(f"    file: {mod_rel}")
+            # Emit per-file directory YAML
+            mlines = [f"source_file: {_yaml_scalar(rel_f)}", "subsystems:"]
+            for gid in gids:
+                fn_m = funcs.get(gid, {})
+                mlines.append(f"  {gid}:")
+                mlines.append(f"    loc: {_yaml_scalar(_rel_loc(fn_m, base_dir))}")
+                if fn_m.get("desc"):
+                    mlines.append(f"    desc: {_yaml_scalar(fn_m['desc'])}")
+                mlines.append(f"    file: {sub_file_map[gid]}")
+            files_out[mod_rel] = "\n".join(mlines).rstrip() + "\n"
+    else:
+        idx_lines.append('nav: "Read subsystems/<name>.yaml to drill down, then read only the exact file:Lstart-Lend range."')
+        idx_lines.append("subsystems:")
+        for gid, g in graphs.items():
+            fn_m = funcs.get(gid, {})
+            loc = _rel_loc(fn_m, base_dir)
+            desc = fn_m.get("desc") or ""
+            child_subs: list[str] = []
+            for n in g.get("nodes", []):
+                cfn = n["fn"]
+                if cfn in graphs and cfn != gid and cfn not in child_subs:
+                    child_subs.append(cfn)
+            idx_lines.append(f"  {gid}:")
+            idx_lines.append(f"    loc: {_yaml_scalar(loc)}")
+            if desc:
+                idx_lines.append(f"    desc: {_yaml_scalar(desc)}")
+            if child_subs:
+                idx_lines.append(f"    children: [{', '.join(_yaml_scalar(c) for c in child_subs)}]")
+            idx_lines.append(f"    file: {sub_file_map[gid]}")
 
-    # List any standalone leaf functions not already inside a subsystem graph so 100% of functions are indexed
-    in_any_graph = set(graphs.keys()) | {n["fn"] for g in graphs.values() for n in g.get("nodes", [])}
-    standalone = [
-        (fid, m) for fid, m in funcs.items()
-        if fid not in in_any_graph and not m.get("isLibrary") and not m.get("isSynthetic")
-    ]
-    if standalone:
-        idx_lines.append("standalone_blocks:")
-        for fid, m in standalone:
-            idx_lines.append(f"  {fid}:")
-            idx_lines.append(f"    loc: {_yaml_scalar(_rel_loc(m, base_dir))}")
-            if m.get("group"):
-                idx_lines.append(f"    group: {_yaml_scalar(m['group'])}")
-            if m.get("desc"):
-                idx_lines.append(f"    desc: {_yaml_scalar(m['desc'])}")
+        # List any standalone leaf functions not already inside a subsystem graph so 100% of functions are indexed
+        in_any_graph = set(graphs.keys()) | {n["fn"] for g in graphs.values() for n in g.get("nodes", [])}
+        standalone = [
+            (fid, m) for fid, m in funcs.items()
+            if fid not in in_any_graph and not m.get("isLibrary") and not m.get("isSynthetic")
+        ]
+        if standalone:
+            idx_lines.append("standalone_blocks:")
+            for fid, m in standalone:
+                idx_lines.append(f"  {fid}:")
+                idx_lines.append(f"    loc: {_yaml_scalar(_rel_loc(m, base_dir))}")
+                if m.get("group"):
+                    idx_lines.append(f"    group: {_yaml_scalar(m['group'])}")
+                if m.get("desc"):
+                    idx_lines.append(f"    desc: {_yaml_scalar(m['desc'])}")
 
-    rich_schemas = {
-        k: v for k, v in schemas.items()
-        if not v.get("isAlias") and v.get("fields") and any(f.get("name") for f in v["fields"])
-    }
-    if rich_schemas:
-        idx_lines.append("schemas:")
-        for sname, info in rich_schemas.items():
-            fnames = [f["name"] for f in info["fields"] if f.get("name")]
-            idx_lines.append(f"  {sname}:")
-            idx_lines.append(f"    type: {_yaml_scalar(info.get('type', 'Object'))}")
-            idx_lines.append(f"    fields: [{', '.join(_yaml_scalar(x) for x in fnames)}]")
+        rich_schemas = {
+            k: v for k, v in schemas.items()
+            if not v.get("isAlias") and v.get("fields") and any(f.get("name") for f in v["fields"])
+        }
+        if rich_schemas:
+            idx_lines.append("schemas:")
+            for sname, info in rich_schemas.items():
+                fnames = [f["name"] for f in info["fields"] if f.get("name")]
+                idx_lines.append(f"  {sname}:")
+                idx_lines.append(f"    type: {_yaml_scalar(info.get('type', 'Object'))}")
+                idx_lines.append(f"    fields: [{', '.join(_yaml_scalar(x) for x in fnames)}]")
 
     files_out["index.yaml"] = "\n".join(idx_lines).rstrip() + "\n"
 
@@ -3331,7 +3654,7 @@ def export_skeleton_tree(
             slines.append(f"  {cfn}:")
             slines.append(f"    loc: {_yaml_scalar(_rel_loc(cmeta, base_dir))}")
             if cfn in graphs:
-                slines.append(f"    subsystem: subsystems/{cfn}.yaml")
+                slines.append(f"    subsystem: {sub_file_map[cfn]}")
             if n.get("group"):
                 slines.append(f"    group: {_yaml_scalar(n['group'])}")
             if cmeta.get("triggers"):
@@ -3397,7 +3720,7 @@ def export_skeleton_tree(
                     for r in ops["reads"]:
                         slines.append(f"      - {_yaml_scalar(r)}")
 
-        files_out[f"subsystems/{gid}.yaml"] = "\n".join(slines).rstrip() + "\n"
+        files_out[sub_file_map[gid]] = "\n".join(slines).rstrip() + "\n"
 
     return files_out
 
@@ -3412,11 +3735,17 @@ def write_skeleton_dir(
     out_root = base_dir / ".blockide"
     subs_dir = out_root / "subsystems"
     subs_dir.mkdir(parents=True, exist_ok=True)
-    # Remove stale subsystem YAML files no longer present
-    expected_subs = {Path(rel).name for rel in tree if rel.startswith("subsystems/")}
+    # Remove stale subsystem/module YAML files no longer present (case-insensitive on Windows)
+    expected_subs = {Path(rel).name.lower() for rel in tree if rel.startswith("subsystems/")}
     for old in subs_dir.glob("*.yaml"):
-        if old.name not in expected_subs:
+        if old.name.lower() not in expected_subs:
             old.unlink(missing_ok=True)
+    files_dir = out_root / "files"
+    if files_dir.is_dir():
+        expected_mods = {Path(rel).name.lower() for rel in tree if rel.startswith("files/")}
+        for old in files_dir.glob("*.yaml"):
+            if old.name.lower() not in expected_mods:
+                old.unlink(missing_ok=True)
     written: list[str] = []
     total_bytes = 0
     for rel, content in tree.items():

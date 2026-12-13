@@ -701,9 +701,21 @@ function drawSignalWires(uiState, boxes) {
   const regularEdges = graph.edges.filter((e) => !e.storeRole && !e.enableEdge);
   const storeEdges = graph.edges.filter((e) => e.storeRole);
   const enableEdges = graph.edges.filter((e) => e.enableEdge);
+  const nodeById = {};
+  nodes.forEach((n) => { nodeById[n.id] = n; });
+  const isBackwardEdge = (e) => {
+    if (e.feedback) return true;
+    const a = boxes[e.from], b = boxes[e.to];
+    if (!a || !b) return false;
+    if (a.col > b.col) return true;
+    if (a.x > b.x + 20) return true;
+    const na = nodeById[e.from], nb = nodeById[e.to];
+    if (a.col === b.col && na && nb && (na.stepOrder || 0) > (nb.stepOrder || 0)) return true;
+    return false;
+  };
   const bundled = bundleEdges(regularEdges);
-  const forwardEdges = bundled.filter((e) => !e.feedback);
-  const feedbackEdges = bundled.filter((e) => e.feedback);
+  const forwardEdges = bundled.filter((e) => !isBackwardEdge(e));
+  const backwardEdges = bundled.filter((e) => isBackwardEdge(e));
 
   const envByTarget = new Map();
   (graph.envInputs || []).forEach((ev) => {
@@ -873,21 +885,90 @@ function drawSignalWires(uiState, boxes) {
     placePinGroup(tx - 10, ty - 2, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "pin-in-style", "pin-in", `fwd_in_${idx}`, e.from, e.to);
   });
 
-  // @cell Routing Feedback and Right Output Rails
-  const bottomBase = Math.max(260, ...nodes.map((n) => boxes[n.id].y + boxes[n.id].h)) + 44;
-  feedbackEdges.forEach((e, idx) => {
+  // @cell Routing Backward / Feedback Signal Wires (bottom-to-bottom if later block sits higher, top-to-top if later block sits lower)
+  const allBoxList = Object.values(boxes);
+  const edgeSlotOut = {}, edgeSlotIn = {};
+  const nextEdgeX = (box, key, baseFrac, stepDir) => {
+    const k = `${box.x}:${box.y}:${key}`;
+    const n = edgeSlotOut[k] || 0;
+    edgeSlotOut[k] = n + 1;
+    const frac = Math.max(0.18, Math.min(0.84, baseFrac + stepDir * n * 0.14));
+    return box.x + box.w * frac;
+  };
+  const nextTargetX = (box, key, baseFrac, stepDir) => {
+    const k = `${box.x}:${box.y}:${key}`;
+    const n = edgeSlotIn[k] || 0;
+    edgeSlotIn[k] = n + 1;
+    const frac = Math.max(0.16, Math.min(0.82, baseFrac + stepDir * n * 0.14));
+    return box.x + box.w * frac;
+  };
+  let botBackLane = 0, topBackLane = 0;
+  backwardEdges.forEach((e, idx) => {
     const a = boxes[e.from], b = boxes[e.to];
     if (!a || !b) return;
-    const railY = bottomBase + idx * 40;
-    maxY = Math.max(maxY, railY + 60);
-    const sx = a.x + a.w * 0.72, sy = a.y + a.h;
-    const tx = b.x + b.w * 0.28, ty = b.y + b.h + 2;
-    const d = `M ${sx} ${sy} L ${sx} ${railY} L ${tx} ${railY} L ${tx} ${ty}`;
-    svg.appendChild(makeSvgEl("path", { d, class: "svg-wire feedback", "data-from": e.from, "data-to": e.to, "marker-end": "url(#arrow-fb)" }));
-    wireCount++;
-    const pairs = e.signals.map(splitPinPair);
-    placePinGroup(sx + 6, sy + 4, pairs.map((p) => ({ text: p.outName, lookup: p.full })), "feedback pin-out-style", "pin-out", `fb_out_${idx}`, e.from, e.to);
-    placePinGroup(tx - 6, ty + 4, pairs.map((p) => ({ text: p.inName, lookup: p.full })), "feedback pin-in-style", "pin-in", `fb_in_${idx}`, e.from, e.to);
+    const isFb = !!e.feedback;
+    const srcFn = (nodeById[e.from] || {}).fn || "";
+    const isTraced = !isFb && uiState.lastTracedFns.includes(srcFn);
+    const wireCls = isFb ? "svg-wire feedback" : `svg-wire ${isTraced ? "traced" : ""}`;
+    const markerEnd = isFb ? "url(#arrow-fb)" : (isTraced ? "url(#arrow-traced)" : "url(#arrow-wire)");
+    const outPinCls = isFb ? "feedback pin-out-style" : "pin-out-style";
+    const inPinCls = isFb ? "feedback pin-in-style" : "pin-in-style";
+
+    // Rule: if later (source) block sits higher (or same row), use bottom-to-bottom edges;
+    // if later (source) block sits lower, use upper (top-to-top) edges.
+    const useBottomEdges = a.y <= b.y;
+    let d = "", sx = 0, sy = 0, tx = 0, ty = 0;
+
+    if (useBottomEdges) {
+      sx = nextEdgeX(a, "bot", 0.72, -1);
+      sy = a.y + a.h;
+      tx = nextTargetX(b, "bot", 0.28, 1);
+      ty = b.y + b.h + 2;
+      const spanL = Math.min(sx, tx) - 10, spanR = Math.max(sx, tx) + 10;
+      const blockingSpan = allBoxList.filter((bx) => bx.x < spanR && bx.x + bx.w > spanL && bx.y + bx.h >= Math.min(sy, ty) - 10);
+      const baseBottom = Math.max(a.y + a.h, b.y + b.h, ...blockingSpan.map((bx) => bx.y + bx.h));
+      const railY = baseBottom + 36 + botBackLane * 36;
+      const blockedVertically = allBoxList.some((bx) => bx !== a && sx >= bx.x - 4 && sx <= bx.x + bx.w + 4 && bx.y >= sy - 4 && bx.y < railY);
+      if (blockedVertically) {
+        const clearX = Math.max(a.x + a.w, b.x + b.w) + 28 + botBackLane * 14;
+        const stepY = sy + 16;
+        d = `M ${sx} ${sy} L ${sx} ${stepY} L ${clearX} ${stepY} L ${clearX} ${railY} L ${tx} ${railY} L ${tx} ${ty}`;
+        maxX = Math.max(maxX, clearX + 60);
+      } else {
+        d = `M ${sx} ${sy} L ${sx} ${railY} L ${tx} ${railY} L ${tx} ${ty}`;
+      }
+      botBackLane++;
+      maxY = Math.max(maxY, railY + 60);
+      svg.appendChild(makeSvgEl("path", { d, class: wireCls, "data-from": e.from, "data-to": e.to, "marker-end": markerEnd }));
+      wireCount++;
+      const pairs = e.signals.map(splitPinPair);
+      placePinGroup(sx + 6, sy + 4, pairs.map((p) => ({ text: p.outName, lookup: p.full })), outPinCls, "pin-out", `fb_out_${idx}`, e.from, e.to);
+      placePinGroup(tx - 6, ty + 4, pairs.map((p) => ({ text: p.inName, lookup: p.full })), inPinCls, "pin-in", `fb_in_${idx}`, e.from, e.to);
+    } else {
+      sx = nextEdgeX(a, "top", 0.72, -1);
+      sy = a.y;
+      tx = nextTargetX(b, "top", 0.28, 1);
+      ty = b.y - 2;
+      const spanL = Math.min(sx, tx) - 10, spanR = Math.max(sx, tx) + 10;
+      const blockingSpan = allBoxList.filter((bx) => bx.x < spanR && bx.x + bx.w > spanL && bx.y <= Math.max(sy, ty) + 10 && bx.y + bx.h >= Math.min(sy, ty) - 36);
+      const baseTop = Math.min(a.y, b.y, ...blockingSpan.map((bx) => bx.y));
+      const railY = Math.max(12, baseTop - 32 - topBackLane * 30);
+      const blockedVertically = allBoxList.some((bx) => bx !== a && sx >= bx.x - 4 && sx <= bx.x + bx.w + 4 && bx.y + bx.h <= sy + 4 && bx.y + bx.h > railY);
+      if (blockedVertically) {
+        const clearX = Math.max(a.x + a.w, b.x + b.w) + 28 + topBackLane * 14;
+        const stepY = Math.max(12, sy - 16);
+        d = `M ${sx} ${sy} L ${sx} ${stepY} L ${clearX} ${stepY} L ${clearX} ${railY} L ${tx} ${railY} L ${tx} ${ty}`;
+        maxX = Math.max(maxX, clearX + 60);
+      } else {
+        d = `M ${sx} ${sy} L ${sx} ${railY} L ${tx} ${railY} L ${tx} ${ty}`;
+      }
+      topBackLane++;
+      svg.appendChild(makeSvgEl("path", { d, class: wireCls, "data-from": e.from, "data-to": e.to, "marker-end": markerEnd }));
+      wireCount++;
+      const pairs = e.signals.map(splitPinPair);
+      placePinGroup(sx + 6, sy - 4, pairs.map((p) => ({ text: p.outName, lookup: p.full })), outPinCls, "pin-out", `fb_out_${idx}`, e.from, e.to);
+      placePinGroup(tx - 6, ty - 4, pairs.map((p) => ({ text: p.inName, lookup: p.full })), inPinCls, "pin-in", `fb_in_${idx}`, e.from, e.to);
+    }
   });
 
   // 4. Right Output Rail

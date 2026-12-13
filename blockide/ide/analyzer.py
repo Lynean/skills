@@ -988,6 +988,22 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 or (isinstance(buf[0], ast.Return) and buf[0].value is not None and not isinstance(buf[0].value, (ast.Name, ast.Constant)))
             )
             if len(buf) < 2 and not is_single_meaningful:
+                # Preserve dataflow through discarded 1-line derived assignments (e.g. `dt = elapsed_us / 1000000.0`)
+                if len(buf) == 1 and isinstance(buf[0], (ast.Assign, ast.AnnAssign)) and buf[0].value is not None:
+                    tgs = buf[0].targets if isinstance(buf[0], ast.Assign) else [buf[0].target]
+                    dst_names = [t.id for t in tgs if isinstance(t, ast.Name) and t.id != "_"]
+                    if dst_names:
+                        produced_set = {o for c in calls for o in c.get("outs", [])}
+                        rhs_refs = [
+                            sub.id for sub in ast.walk(buf[0].value)
+                            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load)
+                            and (sub.id in produced_set or sub.id in py_aliases)
+                        ]
+                        if rhs_refs:
+                            r0, l0 = _resolve_py_alias(rhs_refs[0], rhs_refs[0])
+                            for dn in dst_names:
+                                if dn != r0:
+                                    py_aliases[dn] = (r0, l0)
                 buf.clear()
                 return
             cell_lines = fn_src_lines[s_ln - 1 : min(e_ln, len(fn_src_lines))]
@@ -1196,6 +1212,14 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             for o in outs:
                                 if o != src_root:
                                     py_aliases[o] = (src_root, src_lbl)
+                                    # Loop-carried state update (e.g. `last_us = now_us` inside `while True`):
+                                    # wire feedback back to the loop call that produced `src_root` so it isn't a dangling output
+                                    if inside_loop:
+                                        for prev_c in reversed(calls):
+                                            if prev_c.get("inLoop") and src_root in prev_c.get("outs", []):
+                                                if any(a_r == o for a_r, _, _ in prev_c.get("args", [])):
+                                                    prev_c.setdefault("loopFeedbacks", []).append((src_root, o))
+                                                break
                         if not is_simple_alias:
                             inline_buf.append(st)
                 elif isinstance(st, ast.AugAssign):
@@ -2808,6 +2832,16 @@ def _build_graph_from_calls(
                     if ekey not in seen_edges:
                         seen_edges.add(ekey)
                         edges.append({"from": nid, "to": nid, "label": fb_lbl, "feedback": True})
+                        used_outputs.add((nid, o))
+            for fb_src, fb_dst in c.get("loopFeedbacks", []):
+                if fb_src in store_vars:
+                    continue
+                fb_lbl = f"{fb_src} → {fb_dst} (next tick)"
+                ekey = (nid, nid, fb_lbl, True, False)
+                if ekey not in seen_edges:
+                    seen_edges.add(ekey)
+                    edges.append({"from": nid, "to": nid, "label": fb_lbl, "feedback": True})
+                    used_outputs.add((nid, fb_src))
 
         for o_idx, o in enumerate(c["outs"]):
             if o in store_vars:
@@ -2823,14 +2857,15 @@ def _build_graph_from_calls(
         src_part = e["label"].split("→")[0].strip().split(".")[0].strip()
         consumed_ports.add((e["from"], src_part))
 
-    # Also treat variables referenced in early-return/guard checks (`if (!ok) return;`) as consumed locally
+    # Also treat variables referenced in early-return/guard checks (`if (!ok) return;`, `if elapsed_us < period_us:`) as consumed locally
     parent_body_txt = funcs.get(parent_fn, {}).get("code", "")
     guard_checked_vars: set[str] = set()
     if parent_body_txt:
-        for gm in re.finditer(r"\bif\s*\(\s*!?\s*([A-Za-z_]\w*)\b|\bif\s+(?:not\s+)?([A-Za-z_]\w*)\s*:", parent_body_txt):
-            gv = gm.group(1) or gm.group(2)
-            if gv:
-                guard_checked_vars.add(gv)
+        for gm in re.finditer(r"\bif\s*\(([^)\n]{1,80})\)|\bif\s+([^:\n]{1,80}):", parent_body_txt):
+            cond_txt = gm.group(1) or gm.group(2) or ""
+            for ident in re.findall(r"\b([A-Za-z_]\w*)\b", cond_txt):
+                if ident not in ("not", "and", "or", "in", "is", "True", "False", "None", "null", "true", "false"):
+                    guard_checked_vars.add(ident)
 
     for idx, c in enumerate(calls):
         nid = call_to_nid[idx]

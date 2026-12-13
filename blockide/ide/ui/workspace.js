@@ -110,6 +110,17 @@ function activateWorkspaceTab(uiState, idx) {
   uiState.navStack = [tab.entry || tab.analysis.entry];
   uiState.lastTracedFns = [];
   uiState.blockVerifyResults = {};
+  const pCfg = (tab.analysis && tab.analysis.presetConfig) || null;
+  if (pCfg && pCfg.defaultView) {
+    uiState.viewMode = pCfg.defaultView;
+    const btnVm = document.getElementById("btnViewMode");
+    if (btnVm) btnVm.textContent = uiState.viewMode === "flow" ? "View: Flow" : "View: Dataflow";
+  }
+  const pBadge = document.getElementById("presetBadge");
+  if (pBadge) {
+    if (pCfg && pCfg.label) { pBadge.textContent = `Preset: ${pCfg.label}`; pBadge.style.display = "inline-block"; }
+    else { pBadge.style.display = "none"; }
+  }
   renderWorkspaceTabs(uiState);
   document.getElementById("canvasScroll").scrollTo({ left: 0, top: 0 });
   renderBreadcrumbs(uiState);
@@ -211,6 +222,17 @@ function selectBuiltInProject(uiState, pid) {
   uiState.navStack = [proj.analysis.entry];
   uiState.lastTracedFns = [];
   uiState.blockVerifyResults = {};
+  const pCfg = (proj.analysis && proj.analysis.presetConfig) || null;
+  if (pCfg && pCfg.defaultView) {
+    uiState.viewMode = pCfg.defaultView;
+    const btnVm = document.getElementById("btnViewMode");
+    if (btnVm) btnVm.textContent = uiState.viewMode === "flow" ? "View: Flow" : "View: Dataflow";
+  }
+  const pBadge = document.getElementById("presetBadge");
+  if (pBadge) {
+    if (pCfg && pCfg.label) { pBadge.textContent = `Preset: ${pCfg.label}`; pBadge.style.display = "inline-block"; }
+    else { pBadge.style.display = "none"; }
+  }
   document.getElementById("projectSelect").value = pid;
   document.getElementById("testBanner").className = "test-banner";
   document.getElementById("playPane").classList.remove("visible");

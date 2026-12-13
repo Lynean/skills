@@ -598,6 +598,12 @@
     .svg-wire.seq-flow { stroke: #38bdf8; stroke-width: 1.7; stroke-dasharray: 4 3; opacity: 0.78; }
     body.theme-light .svg-wire.seq-flow { stroke: #0284c7; }
 
+    .preset-badge {
+      font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35);
+      letter-spacing: 0.2px;
+    }
+
     /* Modal */
     .modal-backdrop {
       position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78);
@@ -625,6 +631,7 @@
       </select>
       <input id="nativeFolderInput" type="file" webkitdirectory multiple style="display:none;" />
       <button id="btnReloadDisk" style="font-size:11.5px;display:none;" title="Re-read files directly from local disk">Reload</button>
+      <span id="presetBadge" class="preset-badge" style="display:none;" title="Active architecture preset"></span>
     </div>
     <div class="toolbar">
       <button id="btnViewMode" title="Switch between Dataflow (dependencies) and Flow (execution order)">View: Dataflow</button>

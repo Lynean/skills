@@ -19,6 +19,15 @@ from typing import Any
 _DOC_CACHE: dict[str, str] = {}
 _LANGS_DIR = Path(__file__).resolve().parent / "languages"
 
+PRESET_CONFIGS: dict[str, dict[str, Any]] = {
+    "pipeline": {"label": "Pipeline", "defaultView": "dataflow"},
+    "embedded": {"label": "Embedded", "defaultView": "dataflow"},
+    "webapp": {"label": "Web App", "defaultView": "flow"},
+    "api": {"label": "API", "defaultView": "flow"},
+    "fullstack": {"label": "Full-Stack", "defaultView": "dataflow"},
+    "pubsub": {"label": "Pub/Sub", "defaultView": "dataflow"},
+}
+
 
 def load_language_packs(extra_dir: Path | None = None) -> dict[str, dict[str, Any]]:
     """Dynamically load declarative language packs from ide/languages/*.json
@@ -88,6 +97,9 @@ def _extract_leading_meta(lines: list[str], start_line_1based: int, lang: str, c
         "writes": [],
         "readLabels": {},
         "writeLabels": {},
+        "pubs": [],
+        "subs": [],
+        "httpCalls": [],
         "triggers": [],
         "group": None,
         "color": None,
@@ -166,6 +178,23 @@ def _extract_leading_meta(lines: list[str], start_line_1based: int, lang: str, c
                     meta["writeLabels"][v] = lbl.strip()
                 else:
                     meta["writes"].append(part)
+        elif c.startswith("@pub "):
+            body_p = c[5:].strip()
+            topic, mtype = (body_p.split(":", 1) + [""])[:2]
+            if topic.strip():
+                meta["pubs"].append({"topic": topic.strip(), "type": mtype.strip()})
+        elif c.startswith("@sub "):
+            body_s = c[5:].strip()
+            topic, mtype = (body_s.split(":", 1) + [""])[:2]
+            if topic.strip():
+                meta["subs"].append({"topic": topic.strip(), "type": mtype.strip()})
+        elif c.startswith("@calls "):
+            body_c = c[7:].strip()
+            parts = body_c.split(None, 1)
+            if len(parts) == 2 and parts[0].upper() in ("GET", "POST", "PUT", "DELETE", "PATCH", "ALL"):
+                meta["httpCalls"].append({"method": parts[0].upper(), "path": parts[1].strip()})
+            elif body_c:
+                meta["httpCalls"].append({"method": "GET", "path": body_c})
         elif c.startswith("@trigger "):
             meta["triggers"].append(c[9:].strip())
         elif c.startswith("@group "):
@@ -2694,13 +2723,396 @@ def _extract_schemas(files: list[dict[str, str]], lang: str, res: dict[str, Any]
     return schemas
 
 
-def analyze_project(files: list[dict[str, str]], lang: str, extra_dir: Path | None = None) -> dict[str, Any]:
+def _synthesize_pubsub_graph(files: list[dict[str, str]], res: dict[str, Any]) -> bool:
+    """Synthesizes a top-level `__pubsub__` (ROS / EventBus Node-Topic Graph) connecting
+    publishers to subscribers via named topics (from ROS 1/2 Python/C++, EventBus emit/on, or @pub/@sub tags).
+    """
+    funcs = res.get("functions", {})
+    graphs = res.get("graphs", {})
+    pubs_by_topic: dict[str, list[tuple[str, str]]] = {}   # topic -> [(fn_id, msg_type)]
+    subs_by_topic: dict[str, list[tuple[str, str]]] = {}   # topic -> [(fn_id, msg_type)]
+
+    # 1. Explicit @pub / @sub comments
+    for fid, fm in funcs.items():
+        if fm.get("isSynthetic") or fm.get("isLibrary"):
+            continue
+        for p in fm.get("pubs", []):
+            pubs_by_topic.setdefault(p["topic"], []).append((fid, p.get("type", "")))
+        for s in fm.get("subs", []):
+            subs_by_topic.setdefault(s["topic"], []).append((fid, s.get("type", "")))
+
+    # 2. Auto-detect ROS 2 / ROS 1 / EventBus publishers, subscribers, and timers in code
+    # Map class-level `self.pub_var = create_publisher(Msg, '/topic', ...)` -> (cls, pub_var) -> (topic, msg)
+    pub_vars: dict[tuple[str, str], tuple[str, str]] = {}
+    for fid, fm in funcs.items():
+        if fm.get("isSynthetic") or fm.get("isLibrary"):
+            continue
+        code = fm.get("code", "")
+        cls_name = fm.get("className") or ""
+        # ROS 2 Python: `self.foo = self.create_publisher(MsgType, '/topic', 10)`
+        for m in re.finditer(r"self\.([A-Za-z_]\w*)\s*=\s*self\.create_publisher\s*\(\s*([A-Za-z_][\w.]*)\s*,\s*['\"]([^'\"]+)['\"]", code):
+            pub_vars[(cls_name, m.group(1))] = (m.group(3), m.group(2))
+        # ROS 2 C++: `foo_ = this->create_publisher<MsgType>("/topic", 10)`
+        for m in re.finditer(r"([A-Za-z_]\w*)\s*=\s*(?:this->)?create_publisher\s*<\s*([^>]+)\s*>\s*\(\s*\"([^\"]+)\"", code):
+            pub_vars[(cls_name, m.group(1))] = (m.group(3), m.group(2).split("::")[-1])
+        # ROS 1 Python: `self.foo = rospy.Publisher('/topic', MsgType, ...)`
+        for m in re.finditer(r"(?:self\.)?([A-Za-z_]\w*)\s*=\s*rospy\.Publisher\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*([A-Za-z_][\w.]*)", code):
+            pub_vars[(cls_name, m.group(1))] = (m.group(2), m.group(3))
+        # ROS 2 Python subscription: `self.create_subscription(MsgType, '/topic', self.cb, 10)`
+        for m in re.finditer(r"create_subscription\s*\(\s*([A-Za-z_][\w.]*)\s*,\s*['\"]([^'\"]+)['\"]\s*,\s*(?:self\.)?([A-Za-z_]\w*)", code):
+            cb_id = f"{cls_name}.{m.group(3)}" if (cls_name and f"{cls_name}.{m.group(3)}" in funcs) else m.group(3)
+            if cb_id in funcs:
+                subs_by_topic.setdefault(m.group(2), []).append((cb_id, m.group(1)))
+        # ROS 2 C++ subscription: `create_subscription<MsgType>("/topic", 10, std::bind(&Cls::cb, ...))` or callback name
+        for m in re.finditer(r"create_subscription\s*<\s*([^>]+)\s*>\s*\(\s*\"([^\"]+)\"[^;]*?(?:&[A-Za-z_]\w*::([A-Za-z_]\w*)|,\s*([A-Za-z_]\w*)\s*\))", code):
+            cb_raw = m.group(3) or m.group(4) or ""
+            cb_id = next((k for k in funcs if k == cb_raw or k.endswith(f"::{cb_raw}") or k.endswith(f".{cb_raw}")), "")
+            if cb_id:
+                subs_by_topic.setdefault(m.group(2), []).append((cb_id, m.group(1).split("::")[-1]))
+        # ROS 1 Python subscriber: `rospy.Subscriber('/topic', MsgType, callback)`
+        for m in re.finditer(r"rospy\.Subscriber\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*([A-Za-z_][\w.]*)\s*,\s*(?:self\.)?([A-Za-z_]\w*)", code):
+            cb_id = f"{cls_name}.{m.group(3)}" if (cls_name and f"{cls_name}.{m.group(3)}" in funcs) else m.group(3)
+            if cb_id in funcs:
+                subs_by_topic.setdefault(m.group(1), []).append((cb_id, m.group(2)))
+        # ROS 2 timer: `create_timer(0.05, self.cb)` -> add trigger badge to callback
+        for m in re.finditer(r"create_timer\s*\(\s*([0-9.]+)\s*,\s*(?:self\.)?([A-Za-z_]\w*)", code):
+            cb_id = f"{cls_name}.{m.group(2)}" if (cls_name and f"{cls_name}.{m.group(2)}" in funcs) else m.group(2)
+            if cb_id in funcs:
+                try:
+                    ms = int(round(float(m.group(1)) * 1000))
+                    trig = f"{ms}ms ROS timer"
+                except Exception:
+                    trig = f"{m.group(1)}s ROS timer"
+                if trig not in funcs[cb_id].get("triggers", []):
+                    funcs[cb_id].setdefault("triggers", []).append(trig)
+        # Generic EventBus / MQTT: `.emit("topic", ...)` / `.publish("topic", ...)` / `.on("topic", cb)`
+        for m in re.finditer(r"\.(?:emit|publish)\s*\(\s*['\"]([^'\"]+)['\"]", code):
+            pubs_by_topic.setdefault(m.group(1), []).append((fid, ""))
+        for m in re.finditer(r"\.(?:on|subscribe)\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*(?:this\.)?([A-Za-z_]\w*)", code):
+            if m.group(2) in funcs:
+                subs_by_topic.setdefault(m.group(1), []).append((m.group(2), ""))
+
+    # Resolve `self.<pub_var>.publish(...)` or `<pub_var>->publish(...)` calls inside methods/functions
+    for fid, fm in funcs.items():
+        if fm.get("isSynthetic") or fm.get("isLibrary"):
+            continue
+        code = fm.get("code", "")
+        cls_name = fm.get("className") or ""
+        for (p_cls, p_var), (topic, mtype) in pub_vars.items():
+            if p_cls and cls_name and p_cls != cls_name:
+                continue
+            if re.search(rf"\b{re.escape(p_var)}(?:\.|->)publish\s*\(", code):
+                pubs_by_topic.setdefault(topic, []).append((fid, mtype))
+
+    all_topics = set(pubs_by_topic.keys()) | set(subs_by_topic.keys())
+    if not all_topics:
+        return False
+
+    # Build top-level `__pubsub__` Node/Topic graph
+    involved_fns: list[str] = []
+    for t in sorted(all_topics):
+        for fid, _ in pubs_by_topic.get(t, []) + subs_by_topic.get(t, []):
+            if fid in funcs and fid not in involved_fns:
+                involved_fns.append(fid)
+    if len(involved_fns) < 2:
+        return False
+
+    ps_nodes: list[dict[str, Any]] = []
+    fn_to_nid: dict[str, str] = {}
+    for idx, fid in enumerate(involved_fns):
+        fmeta = funcs[fid]
+        nid = f"ps{idx}_{fid}"
+        fn_to_nid[fid] = nid
+        ps_nodes.append({
+            "id": nid,
+            "fn": fid,
+            "kind": "block",
+            "title": fmeta.get("title", _pretty_title(fid)),
+            "file": fmeta.get("file", ""),
+            "group": fmeta.get("group") or (fmeta.get("className") or fmeta.get("file", "")),
+            "color": fmeta.get("color") or "teal",
+            "triggers": fmeta.get("triggers", []),
+            "guard": "",
+            "isError": False,
+            "inLoop": False,
+            "stepOrder": idx + 1,
+        })
+
+    ps_edges: list[dict[str, Any]] = []
+    ps_envs: list[dict[str, Any]] = []
+    ps_outs: list[dict[str, Any]] = []
+    seen_e: set[tuple[str, str, str]] = set()
+    for t in sorted(all_topics):
+        pubs = pubs_by_topic.get(t, [])
+        subs = subs_by_topic.get(t, [])
+        if pubs and subs:
+            for pfid, pmtype in pubs:
+                for sfid, smtype in subs:
+                    if pfid == sfid or pfid not in fn_to_nid or sfid not in fn_to_nid:
+                        continue
+                    lbl = f"{t} ({pmtype or smtype})" if (pmtype or smtype) else t
+                    key = (fn_to_nid[pfid], fn_to_nid[sfid], lbl)
+                    if key not in seen_e:
+                        seen_e.add(key)
+                        ps_edges.append({"from": fn_to_nid[pfid], "to": fn_to_nid[sfid], "label": lbl, "feedback": False})
+        elif subs:
+            for sfid, smtype in subs:
+                if sfid in fn_to_nid:
+                    lbl = f"{t} ({smtype})" if smtype else t
+                    ps_envs.append({"to": fn_to_nid[sfid], "label": lbl})
+        elif pubs:
+            for pfid, pmtype in pubs:
+                if pfid in fn_to_nid:
+                    lbl = f"{t} ({pmtype})" if pmtype else t
+                    ps_outs.append({"from": fn_to_nid[pfid], "label": lbl})
+
+    if not ps_edges and len(all_topics) < 2:
+        return False
+
+    funcs["__pubsub__"] = {
+        "id": "__pubsub__",
+        "title": "Pub/Sub Topic Graph",
+        "file": "",
+        "filePath": "",
+        "startLine": 1,
+        "endLine": 1,
+        "params": ["External Topics"],
+        "outs": ["Published Topics"],
+        "code": "",
+        "editableSource": "",
+        "desc": f"Top-level Pub/Sub graph wiring {len(involved_fns)} nodes across {len(all_topics)} topics.",
+        "examples": [],
+        "notes": [],
+        "group": None,
+        "color": None,
+        "entry": False,
+        "reads": [],
+        "writes": [],
+        "readLabels": {},
+        "writeLabels": {},
+        "ioDocs": {},
+        "triggers": ["Pub/Sub"],
+        "metaStartLine": 1,
+        "isSynthetic": True,
+    }
+    graphs["__pubsub__"] = {
+        "id": "__pubsub__",
+        "title": "Pub/Sub Topic Graph",
+        "params": ["External Topics"],
+        "outs": ["Published Topics"],
+        "desc": f"Top-level Pub/Sub graph wiring {len(involved_fns)} nodes across {len(all_topics)} topics.",
+        "file": "",
+        "filePath": "",
+        "startLine": 1,
+        "endLine": 1,
+        "nodes": ps_nodes,
+        "stores": [],
+        "edges": ps_edges,
+        "envInputs": ps_envs,
+        "finalOutputs": ps_outs,
+    }
+    return True
+
+
+def _synthesize_fullstack_graph(files: list[dict[str, str]], res: dict[str, Any]) -> bool:
+    """Synthesizes a top-level `__fullstack__` graph wiring Frontend HTTP callers (`fetch`, `axios`, `@calls`)
+    directly to Backend API endpoints (`onRequest*`, Express/FastAPI routes, `@trigger METHOD /path`).
+    """
+    funcs = res.get("functions", {})
+    graphs = res.get("graphs", {})
+
+    def _norm_path(p: str) -> str:
+        p = p.split("?")[0].strip().rstrip("/")
+        return p or "/"
+
+    # 1. Discover Backend API endpoints: (method, path) -> fn_id
+    backend_eps: list[tuple[str, str, str]] = []  # (method, norm_path, fid)
+    for fid, fm in funcs.items():
+        if fm.get("isSynthetic") or fm.get("isLibrary"):
+            continue
+        for trig in fm.get("triggers", []):
+            tm = re.match(r"^(GET|POST|PUT|DELETE|PATCH|ALL)\s+(/[^·\s]+)", trig.strip(), re.I)
+            if tm:
+                backend_eps.append((tm.group(1).upper(), _norm_path(tm.group(2)), fid))
+        # Also infer from Cloudflare file path if no explicit @trigger
+        fpath = (fm.get("filePath") or fm.get("file") or "").replace("\\", "/")
+        if "/api/" in fpath and re.search(r"onRequest(?:Get|Post|Put|Delete|Patch)?$", fid):
+            rel_api = "/api/" + fpath.split("/api/", 1)[1]
+            rel_api = re.sub(r"\.[a-zA-Z0-9]+$", "", rel_api)
+            rel_api = re.sub(r"/\[\[[^\]]+\]\]$", "/*", rel_api)
+            rel_api = re.sub(r"/\[[^\]]+\]$", "/*", rel_api)
+            meth = "ALL"
+            for m_k in ("Get", "Post", "Put", "Delete", "Patch"):
+                if fid.endswith(m_k):
+                    meth = m_k.upper()
+            if not any(ep_fid == fid for _, _, ep_fid in backend_eps):
+                backend_eps.append((meth, _norm_path(rel_api), fid))
+
+    if not backend_eps:
+        return False
+
+    # 2. Discover Frontend HTTP callers
+    frontend_calls: list[tuple[str, str, str]] = []  # (fid, method, norm_path)
+    backend_fids = {fid for _, _, fid in backend_eps}
+    for fid, fm in funcs.items():
+        if fm.get("isSynthetic") or fm.get("isLibrary") or fid in backend_fids:
+            continue
+        for hc in fm.get("httpCalls", []):
+            frontend_calls.append((fid, hc["method"], _norm_path(hc["path"])))
+        code = fm.get("code", "")
+        for m in re.finditer(r"\bfetch\s*\(\s*['\"`]([^'\"`]+)['\"`](?:\s*,\s*\{([^}]{0,220})\})?", code):
+            url = m.group(1)
+            if not url.startswith("/api"):
+                continue
+            opts = m.group(2) or ""
+            mm = re.search(r"method\s*:\s*['\"]([A-Za-z]+)['\"]", opts)
+            meth = mm.group(1).upper() if mm else "GET"
+            frontend_calls.append((fid, meth, _norm_path(url)))
+        for m in re.finditer(r"\baxios\.(get|post|put|delete|patch)\s*\(\s*['\"`]([^'\"`]+)['\"`]", code, re.I):
+            if m.group(2).startswith("/api"):
+                frontend_calls.append((fid, m.group(1).upper(), _norm_path(m.group(2))))
+
+    # Match frontend calls to backend endpoints
+    matched_edges: list[tuple[str, str, str]] = []  # (fe_fid, be_fid, label)
+    for fe_fid, f_meth, f_path in frontend_calls:
+        for b_meth, b_path, be_fid in backend_eps:
+            path_match = (f_path == b_path) or (b_path.endswith("/*") and f_path.startswith(b_path[:-1]))
+            meth_match = (b_meth == "ALL") or (f_meth == b_meth)
+            if path_match and meth_match:
+                lbl = f"{f_meth} {f_path}"
+                if (fe_fid, be_fid, lbl) not in matched_edges:
+                    matched_edges.append((fe_fid, be_fid, lbl))
+
+    if not matched_edges:
+        return False
+
+    fs_nodes: list[dict[str, Any]] = []
+    fn_to_nid: dict[str, str] = {}
+    ordered_fids: list[tuple[str, str]] = []
+    for fe_fid, _, _ in matched_edges:
+        if all(x[0] != fe_fid for x in ordered_fids):
+            ordered_fids.append((fe_fid, "Frontend"))
+    for _, be_fid, _ in matched_edges:
+        if all(x[0] != be_fid for x in ordered_fids):
+            ordered_fids.append((be_fid, "Backend API"))
+
+    for idx, (fid, side) in enumerate(ordered_fids):
+        fmeta = funcs[fid]
+        nid = f"fs{idx}_{fid}"
+        fn_to_nid[fid] = nid
+        fs_nodes.append({
+            "id": nid,
+            "fn": fid,
+            "kind": "block",
+            "title": fmeta.get("title", _pretty_title(fid)),
+            "file": fmeta.get("file", ""),
+            "group": side,
+            "color": "teal" if side == "Frontend" else "blue",
+            "triggers": fmeta.get("triggers", []),
+            "guard": "",
+            "isError": False,
+            "inLoop": False,
+            "stepOrder": idx + 1,
+        })
+
+    fs_edges = [
+        {"from": fn_to_nid[fe], "to": fn_to_nid[be], "label": lbl, "feedback": False}
+        for fe, be, lbl in matched_edges
+    ]
+    funcs["__fullstack__"] = {
+        "id": "__fullstack__",
+        "title": "Full-Stack Architecture",
+        "file": "",
+        "filePath": "",
+        "startLine": 1,
+        "endLine": 1,
+        "params": ["User / Browser"],
+        "outs": ["API Responses"],
+        "code": "",
+        "editableSource": "",
+        "desc": f"Top-level Full-Stack graph connecting {len(fs_edges)} Frontend -> Backend HTTP routes.",
+        "examples": [],
+        "notes": [],
+        "group": None,
+        "color": None,
+        "entry": False,
+        "reads": [],
+        "writes": [],
+        "readLabels": {},
+        "writeLabels": {},
+        "ioDocs": {},
+        "triggers": ["HTTP"],
+        "metaStartLine": 1,
+        "isSynthetic": True,
+    }
+    graphs["__fullstack__"] = {
+        "id": "__fullstack__",
+        "title": "Full-Stack Architecture",
+        "params": ["User / Browser"],
+        "outs": ["API Responses"],
+        "desc": f"Top-level Full-Stack graph connecting {len(fs_edges)} Frontend -> Backend HTTP routes.",
+        "file": "",
+        "filePath": "",
+        "startLine": 1,
+        "endLine": 1,
+        "nodes": fs_nodes,
+        "stores": [],
+        "edges": fs_edges,
+        "envInputs": [],
+        "finalOutputs": [],
+    }
+    return True
+
+
+def _detect_preset(files: list[dict[str, str]], lang: str, res: dict[str, Any], requested: str = "") -> str:
+    req = (requested or "").strip().lower()
+    if req in PRESET_CONFIGS:
+        return req
+    graphs = res.get("graphs", {})
+    if "__fullstack__" in graphs:
+        return "fullstack"
+    if "__pubsub__" in graphs:
+        return "pubsub"
+    if "__routes__" in graphs:
+        return "api"
+    if lang in ("c", "rust"):
+        return "embedded"
+    if lang == "javascript":
+        all_src = "\n".join(f.get("content", "") for f in files)
+        if "document." in all_src or "window." in all_src or "DOMContentLoaded" in graphs:
+            return "webapp"
+        return "api"
+    return "pipeline"
+
+
+def analyze_project(files: list[dict[str, str]], lang: str, extra_dir: Path | None = None, preset: str = "") -> dict[str, Any]:
     packs = load_language_packs(extra_dir)
     lang_pack = packs.get(lang)
     res = _analyze_python(files) if lang == "python" else _analyze_brace_lang(files, lang, lang_pack=lang_pack)
     res["schemas"] = _extract_schemas(files, lang, res, lang_pack=lang_pack)
     res.pop("_classAttrs", None)
     res.pop("_varClassTypes", None)
+
+    # Synthesize architectural bridge graphs when applicable (Full-Stack HTTP or ROS/EventBus Pub/Sub)
+    has_fs = _synthesize_fullstack_graph(files, res)
+    has_ps = _synthesize_pubsub_graph(files, res)
+    active_preset = _detect_preset(files, lang, res, requested=preset)
+    res["preset"] = active_preset
+    res["presetConfig"] = PRESET_CONFIGS[active_preset]
+
+    # Prefer synthesized top-level architecture graph as entry when matching preset
+    if active_preset == "fullstack" and has_fs:
+        res["entry"] = "__fullstack__"
+    elif active_preset == "pubsub" and has_ps:
+        res["entry"] = "__pubsub__"
+    elif has_fs and res.get("entry") not in ("__routes__", "__fullstack__"):
+        res["entry"] = "__fullstack__"
+    elif has_ps and res.get("entry") not in ("__routes__", "__fullstack__", "__pubsub__"):
+        res["entry"] = "__pubsub__"
+
+    # Refresh isSubsystem flags for any newly synthesized graphs
+    for fn in res.get("functions", {}).values():
+        fn["isSubsystem"] = fn["id"] in res.get("graphs", {})
     return res
 
 
@@ -2769,8 +3181,10 @@ def export_skeleton_tree(
     files_out: dict[str, str] = {}
 
     # 1. index.yaml
+    preset_name = analysis.get("preset", "pipeline")
     idx_lines: list[str] = [
         f"project: {_yaml_scalar(project_name)}",
+        f"preset: {_yaml_scalar(preset_name)}",
         f"entry: {_yaml_scalar(entry)}",
         'nav: "Read subsystems/<name>.yaml to drill down, then read only the exact file:Lstart-Lend range."',
         "subsystems:",
@@ -3006,6 +3420,7 @@ def _cli_main() -> None:
     parser = argparse.ArgumentParser(description="Analyze a BlockIDE codebase and export its hierarchical .blockide/ YAML skeleton.")
     parser.add_argument("target", help="Folder or source file to analyze")
     parser.add_argument("--lang", default="", help="Language override (python, javascript, c, rust, go, ...)")
+    parser.add_argument("--preset", default="", choices=["", "pipeline", "embedded", "webapp", "api", "fullstack", "pubsub"], help="Architecture preset (auto-detected if omitted)")
     parser.add_argument("--format", choices=["yaml", "json"], default="yaml", help="Output format")
     parser.add_argument("--write-skeleton", action="store_true", help="Write .blockide/index.yaml and .blockide/subsystems/*.yaml into target folder")
     parser.add_argument("--check-coverage", action="store_true", help="Verify 100%% of functions have BlockIDE @desc annotations (exits 1 if incomplete)")
@@ -3035,7 +3450,7 @@ def _cli_main() -> None:
         files = [{"name": p.name, "path": str(p), "content": p.read_text(encoding="utf-8", errors="replace")} for p in raw_files if ext_map.get(p.suffix.lower()) == lang]
         base_dir = target
 
-    res = analyze_project(files, lang, extra_dir=base_dir)
+    res = analyze_project(files, lang, extra_dir=base_dir, preset=args.preset)
     if args.check_coverage:
         cov = check_annotation_coverage(res, base_dir=base_dir)
         status = "PASS" if cov["ok"] else "INCOMPLETE"

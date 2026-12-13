@@ -97,7 +97,7 @@ def _collect_source_files(target: Path, ext_map: dict[str, str] | None = None) -
     return files_data
 
 
-def _analyze_file_bundle(files_data: list[dict], forced_lang: str = "", extra_dir: Path | None = None) -> tuple[str, int, dict]:
+def _analyze_file_bundle(files_data: list[dict], forced_lang: str = "", extra_dir: Path | None = None, preset: str = "") -> tuple[str, int, dict]:
     ext_map = _get_ext_map(extra_dir)
     counts: dict[str, int] = {}
     for f in files_data:
@@ -109,7 +109,7 @@ def _analyze_file_bundle(files_data: list[dict], forced_lang: str = "", extra_di
     matched = [f for f in files_data if ext_map.get(Path(f["name"]).suffix.lower()) == lang]
     non_tests = [f for f in matched if not f["name"].lower().startswith("test")]
     use_files = non_tests if non_tests else matched
-    analysis = analyze_project(use_files, lang, extra_dir=extra_dir)
+    analysis = analyze_project(use_files, lang, extra_dir=extra_dir, preset=preset)
     return lang, len(use_files), analysis
 
 
@@ -126,6 +126,7 @@ def _analyze_local_paths(paths: list[Path]) -> dict:
         if manifest.exists():
             cfg = json.loads(manifest.read_text(encoding="utf-8"))
             tabs = []
+            root_preset = cfg.get("preset", "")
             for p_cfg in cfg.get("projects", []):
                 sub = paths[0] / p_cfg["path"]
                 if not sub.exists():
@@ -133,11 +134,17 @@ def _analyze_local_paths(paths: list[Path]) -> dict:
                 fdata = _collect_source_files(sub)
                 if not fdata:
                     continue
-                lang, fcount, analysis = _analyze_file_bundle(fdata, forced_lang=p_cfg.get("lang", ""))
+                lang, fcount, analysis = _analyze_file_bundle(
+                    fdata,
+                    forced_lang=p_cfg.get("lang", ""),
+                    extra_dir=sub,
+                    preset=p_cfg.get("preset", root_preset),
+                )
                 tabs.append({
                     "id": p_cfg.get("id", sub.name),
                     "name": p_cfg.get("name", sub.name),
                     "lang": lang,
+                    "preset": analysis.get("preset", "pipeline"),
                     "fileCount": fcount,
                     "entry": p_cfg.get("entry") or analysis["entry"],
                     "analysis": analysis,

@@ -19,9 +19,10 @@ This skill retrofits an **existing codebase** so it can be:
 
 ## 1. Transformation Workflow (4 Mandatory Steps)
 
-### Step 1 — Inventory & Baseline
+### Step 1 — Inventory, Pick Preset & Baseline
 1. Inspect the target folder/file(s): list entry points, functions/methods/classes, shared mutable state (globals/stores/structs), and existing tests.
-2. Run the project's existing test suite first to establish a passing baseline.
+2. Pick the best **architecture preset** (`--preset <name>` and optional `"preset"` in `.blockide.json`): `pipeline` (ML/data — Dataflow), `embedded` (C/C++/Rust firmware/pointers — Dataflow + Global State), `webapp` (Frontend UI/SPA — Flow), `api` (Backend endpoints/queues — Flow + API Router), `fullstack` (Frontend `fetch` -> Backend API bridge), or `pubsub` (ROS/MQTT/EventBus — Topic/Node graph).
+3. Run the project's existing test suite first to establish a passing baseline.
 
 ### Step 2 — Add Comments Only (Zero Code Edits)
 1. **Function Header Comments:** Immediately above each function/method, insert `#` (Python) or `//` (JS/TS/C/Rust/Go) metadata comments:
@@ -75,6 +76,8 @@ This writes:
 | `@color` | `@color <preset_or_hex>` | Block color (`blue`, `green`, `orange`, `purple`, `red`, `teal`, `amber`, `slate`, or `#hex`) |
 | `@cell` | `@cell <step description>` *(inside body)* | Splits a block's code into collapsible notebook-style cells with exact line ranges |
 | `@if` | `@if <natural condition>` *(optional, above `if`)* | Natural-language label for long/vague `if (...)` purple Enable wires |
+| `@pub` / `@sub` | `@pub /topic: Type` / `@sub /topic: Type` *(optional)* | Wires Pub/Sub / ROS nodes by topic (auto-detected for ROS 1/2 & EventBus) |
+| `@calls` | `@calls POST /api/path` *(optional)* | Links Frontend callers to Backend endpoints (auto-detected for `fetch`/`axios`) |
 
 ---
 

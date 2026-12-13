@@ -16,7 +16,7 @@ This skill guides **greenfield authoring** of clean, AST-auto-wired block-diagra
 Always execute in two distinct passes (either as 2 collaborating agents or 2 sequential phases):
 
 ### Phase 1 — Agent 1 (Architect & Spec Author)
-1. **Design the Dataflow Graph:** Identify the top-level orchestrator (`@entry`), nested subsystems, leaf blocks, and any shared mutable `GLOBAL STATE` objects/pointers/dicts.
+1. **Pick Preset & Design the Graph:** Choose the best **architecture preset** (`--preset <name>`): `pipeline` (ML/data), `embedded` (C/C++/Rust firmware), `webapp` (Frontend SPA), `api` (Backend routes/queues), `fullstack` (Frontend <-> Backend HTTP), or `pubsub` (ROS/EventBus topics). Identify the entry point (`@entry`), subsystems, leaf blocks, and shared mutable `GLOBAL STATE`.
 2. **Write Comment Contracts & Empty Stubs First:** Write **all** BlockIDE metadata comments (`@entry`, `@desc`, `@in`, `@out`, `@example`, `@note`, `@trigger`, `@group`, `@color`, `@if`, `@cell`) and empty function signatures before writing implementation logic.
 3. **Define Executable `@example` Cases:** Include both normal cases and edge cases in unified `@example func(args) => expected` rows. Use `@note` for qualitative caveats that aren't executable tests.
 
@@ -48,6 +48,8 @@ Use `#` in Python and `//` in JS/TS/C/Rust/Go immediately above each function or
 | `@color` | `@color <preset_or_hex>` | Block color (`blue`, `green`, `orange`, `purple`, `red`, `teal`, `amber`, `slate`, or `#hex`) |
 | `@cell` | `@cell <step description>` *(inside body)* | Labels meaningful non-function inline blocks (canvas title + `.blockide/` YAML `desc`) and splits code into collapsible cells (1-line only; no `@desc/@in/@out` needed) |
 | `@if` | `@if <natural condition>` *(optional, above `if`)* | Natural-language label for long/vague `if (...)` purple Enable wires |
+| `@pub` / `@sub` | `@pub /topic: Type` / `@sub /topic: Type` *(optional)* | Wires Pub/Sub / ROS nodes by topic (auto-detected for ROS 1/2 & EventBus) |
+| `@calls` | `@calls POST /api/path` *(optional)* | Links Frontend callers to Backend endpoints (auto-detected for `fetch`/`axios`) |
 
 ---
 

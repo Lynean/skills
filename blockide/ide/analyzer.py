@@ -1421,6 +1421,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
         "functions": funcs,
         "graphs": graphs,
         "_classAttrs": class_attrs,
+        "_classAttrsByFile": class_attrs_by_file,
         "_varClassTypes": var_class_types,
     }
 
@@ -3060,6 +3061,37 @@ def _extract_schemas(files: list[dict[str, str]], lang: str, res: dict[str, Any]
     return schemas
 
 
+def _schemas_by_file(
+    files: list[dict[str, str]], lang: str, res: dict[str, Any], lang_pack: dict[str, Any] | None = None
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Named-field schemas of each file on its own, so same-named types in two files both survive."""
+    funcs_by_file: dict[str, dict[str, Any]] = {}
+    for fid, fn in res.get("functions", {}).items():
+        funcs_by_file.setdefault(fn.get("filePath") or fn.get("file", ""), {})[fid] = fn
+    attrs_by_file: dict[str, dict[str, Any]] = {}
+    for (fkey, cls_name), attrs in res.get("_classAttrsByFile", {}).items():
+        attrs_by_file.setdefault(fkey, {})[cls_name] = attrs
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for f in files:
+        fkey = f.get("path") or f["name"]
+        own = {"functions": funcs_by_file.get(fkey, {}), "_classAttrs": attrs_by_file.get(fkey, {})}
+        seen: set[int] = set()
+        for sname, info in _rich_schemas(_extract_schemas([f], lang, own, lang_pack=lang_pack)).items():
+            # A JS object is registered under its variable, function and output names: list it once
+            if id(info) not in seen:
+                seen.add(id(info))
+                out.setdefault(fkey, {})[sname] = info
+    return out
+
+
+def _rich_schemas(schemas: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Schemas worth listing in the skeleton: real definitions with named fields."""
+    return {
+        k: v for k, v in schemas.items()
+        if not v.get("isAlias") and v.get("fields") and any(f.get("name") for f in v["fields"])
+    }
+
+
 def _synthesize_pubsub_graph(files: list[dict[str, str]], res: dict[str, Any]) -> bool:
     """Synthesizes a top-level `__pubsub__` (ROS / EventBus Node-Topic Graph) connecting
     publishers to subscribers via named topics (from ROS 1/2 Python/C++, EventBus emit/on, or @pub/@sub tags).
@@ -3422,6 +3454,10 @@ def _detect_preset(files: list[dict[str, str]], lang: str, res: dict[str, Any], 
     return "pipeline"
 
 
+# Above this many graphs the skeleton index lists files only, with the details in files/<module>.yaml
+_COMPACT_INDEX_GRAPHS = 40
+
+
 def analyze_project(files: list[dict[str, str]], lang: str, extra_dir: Path | None = None, preset: str = "") -> dict[str, Any]:
     packs = load_language_packs(extra_dir)
     lang_pack = packs.get(lang)
@@ -3433,6 +3469,10 @@ def analyze_project(files: list[dict[str, str]], lang: str, extra_dir: Path | No
     # Synthesize architectural bridge graphs when applicable (Full-Stack HTTP or ROS/EventBus Pub/Sub)
     has_fs = _synthesize_fullstack_graph(files, res)
     has_ps = _synthesize_pubsub_graph(files, res)
+    # After the bridge graphs, which can be what takes a project over the limit
+    if len(res.get("graphs", {})) > _COMPACT_INDEX_GRAPHS:
+        res["schemasByFile"] = _schemas_by_file(files, lang, res, lang_pack=lang_pack)
+    res.pop("_classAttrsByFile", None)
     active_preset = _detect_preset(files, lang, res, requested=preset)
     res["preset"] = active_preset
     res["presetConfig"] = PRESET_CONFIGS[active_preset]
@@ -3477,15 +3517,17 @@ def _extract_code_cells(code: str, start_line: int = 1) -> list[dict[str, Any]]:
     return cells
 
 
-def _rel_loc(fn_meta: dict[str, Any], base_dir: Path | None = None) -> str:
-    fpath = fn_meta.get("filePath") or fn_meta.get("file") or ""
+def _rel_file(fpath: str, base_dir: Path | None = None) -> str:
     if base_dir and fpath:
         try:
-            fpath = Path(fpath).resolve().relative_to(base_dir.resolve()).as_posix()
+            return Path(fpath).resolve().relative_to(base_dir.resolve()).as_posix()
         except Exception:
-            fpath = Path(fpath).name
-    elif fpath:
-        fpath = Path(fpath).name
+            pass
+    return Path(fpath).name if fpath else ""
+
+
+def _rel_loc(fn_meta: dict[str, Any], base_dir: Path | None = None) -> str:
+    fpath = _rel_file(fn_meta.get("filePath") or fn_meta.get("file") or "", base_dir)
     s_ln = fn_meta.get("startLine", 1)
     e_ln = fn_meta.get("endLine", s_ln)
     return f"{fpath}:L{s_ln}-L{e_ln}" if fpath else f"L{s_ln}-L{e_ln}"
@@ -3507,7 +3549,8 @@ def export_skeleton_tree(
     base_dir: Path | None = None,
 ) -> dict[str, str]:
     """Generates a progressive-disclosure `.blockide/` YAML skeleton tree:
-    - `index.yaml`: top-level entry, subsystem directory, and shared data schemas
+    - `index.yaml`: top-level entry, subsystem directory, standalone blocks, and shared data schemas
+    - `files/<module>.yaml` (large projects only): the same three lists for one source file; `index.yaml` then lists files
     - `subsystems/<name>.yaml`: focused per-subsystem blocks, @cells, wires, enable gates, and Global State ops
     """
     entry = analysis.get("entry", "")
@@ -3532,25 +3575,63 @@ def export_skeleton_tree(
 
     # 1. index.yaml (compact file-grouped directory for large repos >40 subsystems; full listing for <=40)
     preset_name = analysis.get("preset", "pipeline")
-    is_large = len(graphs) > 40
+    is_large = len(graphs) > _COMPACT_INDEX_GRAPHS
+
+    # Leaf functions not already inside a subsystem graph, listed separately so 100% of functions are indexed
+    in_any_graph = set(graphs) | {n["fn"] for g in graphs.values() for n in g.get("nodes", [])}
+    standalone = {
+        fid: m for fid, m in funcs.items()
+        if fid not in in_any_graph and not m.get("isLibrary") and not m.get("isSynthetic")
+    }
+
+    def _standalone_lines(blocks: dict[str, dict[str, Any]]) -> list[str]:
+        out = ["standalone_blocks:"] if blocks else []
+        for fid, m in blocks.items():
+            out.append(f"  {fid}:")
+            out.append(f"    loc: {_yaml_scalar(_rel_loc(m, base_dir))}")
+            if m.get("group"):
+                out.append(f"    group: {_yaml_scalar(m['group'])}")
+            if m.get("desc"):
+                out.append(f"    desc: {_yaml_scalar(m['desc'])}")
+        return out
+
+    def _schema_lines(rich: dict[str, dict[str, Any]]) -> list[str]:
+        out = ["schemas:"] if rich else []
+        for sname, info in rich.items():
+            fnames = [f["name"] for f in info["fields"] if f.get("name")]
+            out.append(f"  {sname}:")
+            out.append(f"    type: {_yaml_scalar(info.get('type', 'Object'))}")
+            out.append(f"    fields: [{', '.join(_yaml_scalar(x) for x in fnames)}]")
+        return out
+
     idx_lines: list[str] = [
         f"project: {_yaml_scalar(project_name)}",
         f"preset: {_yaml_scalar(preset_name)}",
         f"entry: {_yaml_scalar(entry)}",
     ]
+
+    def _source_of(fn_meta: dict[str, Any]) -> str:
+        return _rel_file(fn_meta.get("filePath") or fn_meta.get("file") or "", base_dir) or "(virtual)"
+
     if is_large:
-        idx_lines.append('nav: "Large project: read files/<module>.yaml to pick a subsystem, then subsystems/<name>.yaml, then file:Lstart-Lend."')
+        idx_lines.append('nav: "Large project: read files/<module>.yaml to pick a subsystem, standalone block or schema, then subsystems/<name>.yaml, then file:Lstart-Lend."')
         idx_lines.append(f"total_subsystems: {len(graphs)}")
-        # Group subsystems by relative source file
+        # Group everything by relative source file; a file with no subsystem still needs its page
         by_file: dict[str, list[str]] = {}
         for gid in graphs:
-            fn_m = funcs.get(gid, {})
-            loc = _rel_loc(fn_m, base_dir)
-            rel_f = loc.split(":L", 1)[0] if ":L" in loc else "(virtual)"
-            by_file.setdefault(rel_f, []).append(gid)
+            by_file.setdefault(_source_of(funcs.get(gid, {})), []).append(gid)
+        alone_by_file: dict[str, dict[str, dict[str, Any]]] = {}
+        for fid, m in standalone.items():
+            alone_by_file.setdefault(_source_of(m), {})[fid] = m
+        schemas_by_file: dict[str, dict[str, dict[str, Any]]] = {}
+        for fkey, rich in analysis.get("schemasByFile", {}).items():
+            schemas_by_file.setdefault(_rel_file(fkey, base_dir), {}).update(rich)
         idx_lines.append("files:")
         used_mod_lower: set[str] = set()
-        for rel_f, gids in sorted(by_file.items()):
+        for rel_f in sorted({*by_file, *alone_by_file, *schemas_by_file}):
+            gids = by_file.get(rel_f, [])
+            alone = alone_by_file.get(rel_f, {})
+            rich = schemas_by_file.get(rel_f, {})
             safe_m = re.sub(r'[^A-Za-z0-9._-]+', "_", rel_f.replace("/", "__")).strip("._") or "root"
             cand_m = safe_m
             n = 2
@@ -3560,10 +3641,12 @@ def export_skeleton_tree(
             used_mod_lower.add(cand_m.lower())
             mod_rel = f"files/{cand_m}.yaml"
             idx_lines.append(f"  {_yaml_scalar(rel_f)}:")
-            idx_lines.append(f"    subsystems: {len(gids)}")
+            for label, count in (("subsystems", len(gids)), ("standalone_blocks", len(alone)), ("schemas", len(rich))):
+                if count:
+                    idx_lines.append(f"    {label}: {count}")
             idx_lines.append(f"    file: {mod_rel}")
             # Emit per-file directory YAML
-            mlines = [f"source_file: {_yaml_scalar(rel_f)}", "subsystems:"]
+            mlines = [f"source_file: {_yaml_scalar(rel_f)}"] + (["subsystems:"] if gids else [])
             for gid in gids:
                 fn_m = funcs.get(gid, {})
                 mlines.append(f"  {gid}:")
@@ -3571,6 +3654,7 @@ def export_skeleton_tree(
                 if fn_m.get("desc"):
                     mlines.append(f"    desc: {_yaml_scalar(fn_m['desc'])}")
                 mlines.append(f"    file: {sub_file_map[gid]}")
+            mlines += _standalone_lines(alone) + _schema_lines(rich)
             files_out[mod_rel] = "\n".join(mlines).rstrip() + "\n"
     else:
         idx_lines.append('nav: "Read subsystems/<name>.yaml to drill down, then read only the exact file:Lstart-Lend range."')
@@ -3591,34 +3675,7 @@ def export_skeleton_tree(
             if child_subs:
                 idx_lines.append(f"    children: [{', '.join(_yaml_scalar(c) for c in child_subs)}]")
             idx_lines.append(f"    file: {sub_file_map[gid]}")
-
-        # List any standalone leaf functions not already inside a subsystem graph so 100% of functions are indexed
-        in_any_graph = set(graphs.keys()) | {n["fn"] for g in graphs.values() for n in g.get("nodes", [])}
-        standalone = [
-            (fid, m) for fid, m in funcs.items()
-            if fid not in in_any_graph and not m.get("isLibrary") and not m.get("isSynthetic")
-        ]
-        if standalone:
-            idx_lines.append("standalone_blocks:")
-            for fid, m in standalone:
-                idx_lines.append(f"  {fid}:")
-                idx_lines.append(f"    loc: {_yaml_scalar(_rel_loc(m, base_dir))}")
-                if m.get("group"):
-                    idx_lines.append(f"    group: {_yaml_scalar(m['group'])}")
-                if m.get("desc"):
-                    idx_lines.append(f"    desc: {_yaml_scalar(m['desc'])}")
-
-        rich_schemas = {
-            k: v for k, v in schemas.items()
-            if not v.get("isAlias") and v.get("fields") and any(f.get("name") for f in v["fields"])
-        }
-        if rich_schemas:
-            idx_lines.append("schemas:")
-            for sname, info in rich_schemas.items():
-                fnames = [f["name"] for f in info["fields"] if f.get("name")]
-                idx_lines.append(f"  {sname}:")
-                idx_lines.append(f"    type: {_yaml_scalar(info.get('type', 'Object'))}")
-                idx_lines.append(f"    fields: [{', '.join(_yaml_scalar(x) for x in fnames)}]")
+        idx_lines += _standalone_lines(standalone) + _schema_lines(_rich_schemas(schemas))
 
     files_out["index.yaml"] = "\n".join(idx_lines).rstrip() + "\n"
 

@@ -1,11 +1,12 @@
-"""Call-resolution and call-collection contracts for the Python analyzer. Run: python ide/test_analyzer.py"""
+"""Call-resolution, call-collection and skeleton contracts for the analyzer. Run: python ide/test_analyzer.py"""
 import sys
+import tempfile
 import textwrap
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from analyzer import analyze_project  # noqa: E402
+from analyzer import analyze_project, export_skeleton_tree, write_skeleton_dir  # noqa: E402
 
 
 def links(sources: dict[str, str], caller: str) -> set[tuple[str, int]]:
@@ -115,6 +116,82 @@ class CallCollection(unittest.TestCase):
         graph = res["graphs"]["go"]
         fn = {n["id"]: n["fn"] for n in graph["nodes"]}
         self.assertIn(("ok", "act"), {(fn.get(e["from"]), fn.get(e["to"])) for e in graph["edges"] if e.get("enableEdge")})
+
+
+class SkeletonContents(unittest.TestCase):
+    CONFIG = "class Config:\n    def __init__(self):\n        self.{field} = 1\n\n"
+
+    def build(self, pairs: int, lang: str = "python") -> tuple[dict, dict[str, str]]:
+        """A project with `pairs` caller graphs plus standalone functions and a same-named class in two files."""
+        if lang == "python":
+            calls = "".join(f"def leaf{i}():\n    return {i}\n\ndef go{i}():\n    return leaf{i}()\n\n" for i in range(pairs))
+            sources = {
+                "p/main.py": calls + self.CONFIG.format(field="alpha"),
+                "p/only_leaf.py": "def lonely():\n    \"\"\"Nobody calls me.\"\"\"\n    return 1\n",
+                "p/only_schema.py": self.CONFIG.format(field="beta"),
+            }
+        else:
+            calls = "".join(f"function leaf{i}() {{\n  return {i};\n}}\nfunction go{i}() {{\n  return leaf{i}();\n}}\n" for i in range(pairs))
+            sources = {
+                "p/main.js": calls,
+                "p/only_leaf.js": "function lonely() {\n  return 1;\n}\n",
+                "p/only_schema.js": "const state = {\n  alpha: 1,\n  beta: 2,\n};\n",
+            }
+        files = [{"name": Path(p).name, "path": p, "content": src} for p, src in sources.items()]
+        res = analyze_project(files, lang)
+        return res, export_skeleton_tree(res)
+
+    def test_every_function_and_schema_is_listed_at_both_sizes(self):
+        for pairs in (3, 60):
+            for lang, schema_fields in (("python", ["alpha"]), ("javascript", ["alpha, beta"])):
+                with self.subTest(pairs=pairs, lang=lang):
+                    res, tree = self.build(pairs, lang)
+                    self.assertEqual("files:" in tree["index.yaml"], pairs == 60)
+                    text = "\n".join(tree.values())
+                    for fid, meta in res["functions"].items():
+                        if not meta.get("isSynthetic"):
+                            self.assertIn(f"  {fid}:\n", text)
+                    if pairs == 60:
+                        for fields in schema_fields:
+                            self.assertIn(f"fields: [{fields}]", text)
+
+    def test_large_project_keeps_same_named_schemas_apart(self):
+        _, tree = self.build(60)
+        self.assertIn("fields: [alpha]", tree["files/main.py.yaml"])
+        self.assertIn("fields: [beta]", tree["files/only_schema.py.yaml"])
+
+    def test_schemas_survive_when_a_bridge_graph_crosses_the_limit(self):
+        calls = "".join(f"def leaf{i}():\n    return {i}\n\ndef go{i}():\n    return leaf{i}()\n\n" for i in range(39))  # + Config = 40, + __pubsub__ = 41
+        nodes = "# @pub /t: Msg\ndef talk():\n    return 1\n\n# @sub /t: Msg\ndef hear():\n    return 2\n\n"
+        src = calls + nodes + self.CONFIG.format(field="alpha")
+        res = analyze_project([{"name": "a.py", "path": "p/a.py", "content": src}], "python")
+        self.assertIn("__pubsub__", res["graphs"])
+        self.assertEqual(len(res["graphs"]), 41)
+        self.assertIn("fields: [alpha]", export_skeleton_tree(res)["files/a.py.yaml"])
+
+    def test_large_index_links_to_every_page(self):
+        _, tree = self.build(60)
+        for rel in tree:
+            if rel.startswith("files/"):
+                self.assertIn(f"file: {rel}\n", tree["index.yaml"])
+
+    def test_names_differing_only_by_case_get_their_own_file(self):
+        src = "def leaf():\n    return 1\n\ndef _pool():\n    return leaf()\n\ndef _Pool():\n    return leaf()\n"
+        res = analyze_project([{"name": "a.py", "path": "p/a.py", "content": src}], "python")
+        with tempfile.TemporaryDirectory() as tmp:
+            out, written, _ = write_skeleton_dir(res, Path(tmp))
+            on_disk = [p for p in out.rglob("*.yaml")]
+            self.assertEqual(len(on_disk), len(written))
+            first_lines = {p.read_text(encoding="utf-8").splitlines()[0] for p in (out / "subsystems").iterdir()}
+        self.assertEqual(first_lines, {"subsystem: _pool", "subsystem: _Pool"})
+
+    def test_shrinking_below_the_limit_removes_stale_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for pairs in (60, 3):
+                res, _ = self.build(pairs)
+                out, written, _ = write_skeleton_dir(res, Path(tmp))
+                on_disk = {p.relative_to(out).as_posix() for p in out.rglob("*.yaml")}
+                self.assertEqual(on_disk, set(written))
 
 
 if __name__ == "__main__":

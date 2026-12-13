@@ -7,7 +7,7 @@ description: Annotates an existing codebase (Python, JS/TS, C/C++, Rust, Go, etc
 
 This skill retrofits an **existing codebase** so it can be:
 1. Visualized live in the Simulink-style Dataflow Block-Diagram IDE (`ide/server.py`), and
-2. Navigated cleanly by AI agents via a progressive-disclosure **`.blockide/` YAML skeleton** (`index.yaml` -> `subsystems/<name>.yaml` -> exact `file:Lstart-Lend` or `@cell`).
+2. Navigated cleanly by AI agents via a progressive-disclosure **`.blockide/` YAML skeleton** (`index.yaml` -> `files/<module>.yaml` on large projects -> `subsystems/<name>.yaml` -> exact `file:Lstart-Lend` or `@cell`).
 
 > **STRICT COMMENT-ONLY RULE:**
 > **NEVER rewrite, refactor, rename, split, reorder, or alter any executable code statement.**
@@ -50,7 +50,8 @@ Run the analyzer CLI to generate the progressive-disclosure YAML skeleton:
 python ide/analyzer.py <project_folder> --write-skeleton
 ```
 This writes:
-- `<project_folder>/.blockide/index.yaml` — compact entry point, subsystem directory, and data schemas.
+- `<project_folder>/.blockide/index.yaml` — compact entry point. Up to 40 subsystems it lists every subsystem, standalone block, and data schema; above 40 it lists source files only, with a count of each.
+- `<project_folder>/.blockide/files/<module>.yaml` *(above 40 subsystems only)* — the subsystems, standalone blocks, and data schemas of one source file.
 - `<project_folder>/.blockide/subsystems/<name>.yaml` — per-subsystem blocks, `@cell` line ranges, dataflow wires, purple Enable gates, and Global State reads/writes.
 
 ### Step 4 — Verify Coverage & Run Tests (Mandatory)
@@ -58,7 +59,7 @@ This writes:
    ```bash
    python ide/analyzer.py <project_folder> --check-coverage --write-skeleton
    ```
-   Do **not** finish while `--check-coverage` reports any missing functions, `0 dataflow graphs`, or an `@entry` with no graph. Confirm `.blockide/index.yaml` lists all subsystems (and any `standalone_blocks:`).
+   Do **not** finish while `--check-coverage` reports any missing functions, `0 dataflow graphs`, or an `@entry` with no graph. Confirm `.blockide/index.yaml` lists all subsystems (and any `standalone_blocks:`), or, above 40 subsystems, that it lists every source file and the `files/*.yaml` pages do.
 2. **Diff Check (Comment-Only Guarantee):** Confirm via `git diff` that **only comment lines** (and `.blockide/` / optional `.blockide.json`) were added — zero executable code lines modified.
 3. **Test Verification:** Re-run the project's existing test suite (and `spec_runner.py` / **Run & Verify** in the IDE for any `@example` cases) and confirm **100% pass**.
 
@@ -87,6 +88,6 @@ This writes:
 ## 3. Navigating Transformed Codebases (For Future AI Edits)
 
 Once `.blockide/` exists in a project:
-1. Read `.blockide/index.yaml` first (~300 tokens) to locate the target subsystem.
+1. Read `.blockide/index.yaml` first to locate the target subsystem. If it has a `files:` list instead of `subsystems:`, open the one `.blockide/files/<module>.yaml` page for the source file you need and pick the subsystem, standalone block, or schema there.
 2. Read only `.blockide/subsystems/<name>.yaml` to pinpoint the exact block, its `@cell` line range, and its Global State / wire blast radius.
 3. Read and edit only the exact `file:Lstart-Lend` range, then re-run `python ide/analyzer.py <project_folder> --write-skeleton` and tests.

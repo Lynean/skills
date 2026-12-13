@@ -27,7 +27,7 @@ Always execute in two distinct passes (either as 2 collaborating agents or 2 seq
    - Run all unit tests + per-block `@example` verification (`python ide/spec_runner.py` or **Run & Verify** in the IDE).
    - Fix any failing block until **100% of `@example` cases and tests pass**.
 4. **Export AI Skeleton (Mandatory):**
-   - Run `python ide/analyzer.py <project_folder> --write-skeleton` to generate `.blockide/index.yaml` and `.blockide/subsystems/<name>.yaml`.
+   - Run `python ide/analyzer.py <project_folder> --write-skeleton` to generate `.blockide/index.yaml`, `.blockide/subsystems/<name>.yaml`, and (above 40 subsystems) `.blockide/files/<module>.yaml`.
 
 ---
 

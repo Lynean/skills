@@ -1330,7 +1330,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
         fn_pat = re.compile(r"^[ \t]*(?:export\s+(?:default\s+)?)?(async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{", re.M)
     else:
         fn_pat = re.compile(
-            r"^[ \t]*(?:static\s+)?(?:const\s+)?(?:unsigned\s+)?[A-Za-z_]\w*(?:\s*\*+)?\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{",
+            r"^[ \t]*(?:static\s+|inline\s+|constexpr\s+|virtual\s+|extern\s+)*(?:const\s+)?(?:unsigned\s+|signed\s+|struct\s+)?[A-Za-z_][\w:<>]*(?:\s*[*&]+)?\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)\s*\(([^)]*)\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{",
             re.M,
         )
 
@@ -1659,8 +1659,16 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 else:
                     resolved_raw.append(r_arg)
             args = _extract_brace_args(resolved_raw, funcs[callee].get("params", []), lang=lang)
+            # Resolve pointer/reference/local aliases (`State *p = &state; update(p)` -> root `state`)
+            resolved_args = []
+            for r_root, r_clean, r_pname in args:
+                if r_root in local_aliases:
+                    canon = local_aliases[r_root].split(".")[0]
+                    resolved_args.append((canon, r_clean, r_pname))
+                else:
+                    resolved_args.append((r_root, r_clean, r_pname))
             calls.append({
-                "callee": callee, "args": args, "outs": outs,
+                "callee": callee, "args": resolved_args, "outs": outs,
                 "inLoop": in_loop_flag, "loopHeader": loop_hdr_s, "guard": g_lbl, "guardRoot": g_root, "isError": err_flag,
             })
 
@@ -1777,6 +1785,15 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             am = alias_pat.match(line)
             if am and am.group(1) != am.group(2):
                 local_aliases[am.group(1)] = am.group(2)
+            # Track C/C++ pointer & reference aliases (`State *p = &state;`, `State &r = state;`, `int *q = p;`)
+            if lang == "c":
+                cm_ptr = re.match(
+                    r"^(?:const\s+)?(?:struct\s+)?[A-Za-z_][\w:<>]*\s*[*&]+\s*([A-Za-z_]\w*)\s*=\s*&?([A-Za-z_]\w*)\s*;",
+                    line,
+                )
+                if cm_ptr and cm_ptr.group(1) != cm_ptr.group(2):
+                    target_v = local_aliases.get(cm_ptr.group(2), cm_ptr.group(2))
+                    local_aliases[cm_ptr.group(1)] = target_v
             # Track JS destructuring aliases (`const { request, action } = body`) and bare reassignments (`lastErr = err`)
             dm_destr = re.match(r"^(?:const|let|var)\s+\{([^}]+)\}\s*=\s*([A-Za-z_]\w*)", line)
             if dm_destr:
@@ -2124,12 +2141,18 @@ def _detect_shared_stores(
                 # Record value-passed reads too (e.g. Go `formatSummary(*state)`); store promotion still requires >=1 write
                 reads = (root in explicit_r) or True
             elif lang == "c":
-                if "*" not in p_decl and root not in explicit_w and root not in explicit_r:
-                    continue
-                is_const = p_decl.startswith("const ")
-                writes = (root in explicit_w) or (not is_const and "*" in p_decl)
+                is_ptr_or_ref = ("*" in p_decl) or ("&" in p_decl) or ("shared_ptr" in p_decl) or ("unique_ptr" in p_decl)
+                is_const = bool(re.match(r"^\s*const\b", p_decl))
+                # Also detect body-level pointer/ref mutations (essential for inline blocks & synthetic cells without type decls)
+                c_body_mut = bool(
+                    dst_param and re.search(
+                        rf"(?:\*{re.escape(dst_param)}\s*(?:=(?!=)|\+=|-=|\+\+|--)|(?:\+\+|--)\s*\(\s*\*{re.escape(dst_param)}\s*\)|\b{re.escape(dst_param)}(?:->|\.)[A-Za-z_]\w*(?:\[[^\]]+\])?\s*(?:=(?!=)|\+=|-=|\|=|&=|\+\+|--)|\b{re.escape(dst_param)}\[[^\]]+\]\s*(?:=(?!=)|\+=|-=|\+\+|--)|memset\s*\(\s*{re.escape(dst_param)}\b)",
+                        body,
+                    )
+                )
+                writes = (root in explicit_w) or (dst_param in explicit_w) or (not is_const and is_ptr_or_ref) or c_body_mut
                 is_init = callee.endswith("_init") or "init_game" in callee
-                reads = (root in explicit_r) or is_const or (not is_init)
+                reads = (root in explicit_r) or is_const or (not is_init) or (not writes)
             else:
                 writes = (root in explicit_w) or (dst_param in explicit_w) or _js_body_mutates_param(body, dst_param)
                 # Also detect JS wrapper calling a mutating sub-function with dst_param
@@ -2200,18 +2223,27 @@ def _detect_shared_stores(
                 }
 
     if lang == "c":
-        for gm in re.finditer(r"^\s*static\s+(?!const\b)([A-Za-z0-9_ \t\*]+?)\s+([a-z_][A-Za-z0-9_]*)(\[[^\]]+\])?\s*(?:=|;)", all_src, re.M):
+        # Detect file-scope C/C++ mutable globals (both `static` and non-static, including pointers like `State *g_ctx = nullptr;`)
+        c_global_pat = re.compile(
+            r"^(?:static\s+|extern\s+)?(?!const\b|return\b|typedef\b|struct\b|enum\b|class\b|namespace\b|using\b|#|if\b|for\b|while\b|switch\b)"
+            r"([A-Za-z_][\w:<> \t]*?(?:\s*\*+\s*|\s+))([a-z_][A-Za-z0-9_]*)(\[[^\]]+\])?\s*(?:=[^;({]+|;)",
+            re.M,
+        )
+        for gm in c_global_pat.finditer(all_src):
             gtype = (gm.group(1).strip() + (gm.group(3) or "")).strip()
             gname = gm.group(2).strip()
-            if gname in stores:
+            if gname in stores or gname in funcs:
                 continue
             g_accesses = []
             for idx, c in enumerate(calls):
                 body = bodies.get(c["callee"], "")
                 if re.search(rf"\b{re.escape(gname)}\b", body):
-                    writes = bool(re.search(rf"(?:memset\s*\(\s*{re.escape(gname)}|\b{re.escape(gname)}(?:\[[^\]]+\])?\s*(?:=(?!=)|\+=|-=|\|=|&=|\+\+|--))", body))
-                    # Strip LHS array/scalar assignment targets before checking reads so `g_ring_buf[i] = 0` is not counted as a read
-                    body_no_lhs = re.sub(rf"\b{re.escape(gname)}(?:\[[^\]]+\])?\s*=(?!=)", "", body)
+                    writes = bool(re.search(
+                        rf"(?:memset\s*\(\s*{re.escape(gname)}|\*{re.escape(gname)}\s*(?:=(?!=)|\+=|-=|\+\+|--)|\b{re.escape(gname)}(?:(?:->|\.)[A-Za-z_]\w*|\[[^\]]+\])?\s*(?:=(?!=)|\+=|-=|\|=|&=|\+\+|--))",
+                        body,
+                    ))
+                    # Strip LHS array/scalar/field assignment targets before checking reads so `g_ring_buf[i] = 0` is not counted as a read
+                    body_no_lhs = re.sub(rf"\b{re.escape(gname)}(?:(?:->|\.)[A-Za-z_]\w*|\[[^\]]+\])?\s*=(?!=)", "", body)
                     reads = bool(re.search(rf"\b{re.escape(gname)}\b", body_no_lhs)) or not writes
                     g_accesses.append((idx, gname, reads, writes))
             if len(g_accesses) >= 2 and any(w for _, _, _, w in g_accesses):
@@ -2980,7 +3012,12 @@ def _cli_main() -> None:
     args = parser.parse_args()
 
     target = Path(args.target).resolve()
-    ext_map = {".py": "python", ".js": "javascript", ".mjs": "javascript", ".ts": "javascript", ".c": "c", ".h": "c", ".rs": "rust", ".go": "go"}
+    ext_map = {
+        ".py": "python",
+        ".js": "javascript", ".mjs": "javascript", ".ts": "javascript",
+        ".c": "c", ".h": "c", ".cpp": "c", ".cc": "c", ".cxx": "c", ".hpp": "c",
+        ".rs": "rust", ".go": "go",
+    }
     if target.is_file():
         files = [{"name": target.name, "path": str(target), "content": target.read_text(encoding="utf-8", errors="replace")}]
         lang = args.lang or ext_map.get(target.suffix.lower(), "javascript")

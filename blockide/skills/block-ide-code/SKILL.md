@@ -55,7 +55,7 @@ Use `#` in Python and `//` in JS/TS/C/Rust/Go immediately above each function or
 
 1. **Named Return Variables:** Assign to the exact `@out` variable before returning (`game_dict = {...}; return game_dict`).
 2. **Explicit Orchestrator Dataflow:** Assign each step's result to a named variable and pass it explicitly to downstream blocks so Def-Use analysis draws exact port-to-port wires and loop feedback rails.
-3. **Global State Bus:** Shared mutable objects/pointers/dicts are automatically detected by the AST and rendered on a 2-highway Global State bus (1 orange dashed Write Highway + 1 blue Read Highway) with `read <var>` / `write <var>` pins anchored under each block — no manual `@reads`/`@writes` comments needed.
+3. **Global State Bus:** Shared mutable objects, dicts, and C/C++ pointers (`*`), pointer aliases (`T *p = &x`), references (`&`), and smart pointers (`shared_ptr`/`unique_ptr`) are automatically detected by the AST and rendered on a 2-highway Global State bus (1 orange dashed Write Highway + 1 blue Read Highway) with `read <var>` / `write <var>` pins anchored under each block — no manual `@reads`/`@writes` comments needed.
 4. **Adding Any New Language:** Drop a declarative JSON language pack into `ide/languages/<lang>.json` (or `.blockide-langs.json` in the project root) with `extensions`, `commentPrefix`, `fnPattern`, `mutParamPattern`, `structPattern`, and `highlight` token lists.
 
 ---

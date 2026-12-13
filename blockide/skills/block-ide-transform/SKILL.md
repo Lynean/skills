@@ -37,7 +37,7 @@ This skill retrofits an **existing codebase** so it can be:
    - Above long, combined, or vague `if (...)` statements, optionally insert `// @if <natural condition>` so purple Enable wires display a clear natural-language condition without truncation.
 3. **Do NOT Touch Executable Code:**
    - Do not rename variables, do not extract helper functions, do not move lines, and do not reformat logic.
-   - Global State reads/writes (`read <var>` / `write <var>`) are inferred automatically from the existing AST — no code changes or `@reads`/`@writes` overrides required.
+   - Global State reads/writes (`read <var>` / `write <var>`) — including C/C++ raw pointers (`*`), pointer aliases (`T *p = &x`), C++ references (`&`), smart pointers (`shared_ptr`/`unique_ptr`), and file-scope globals — are inferred automatically from the existing AST; no code changes or `@reads`/`@writes` overrides required.
 4. **Optional Multi-Project Manifest:** If the repo contains multiple independent apps/services, you may add a `.blockide.json` manifest in the repo root so the IDE opens them as tabs.
 
 ### Step 3 — Generate `.blockide/` AI Skeleton (Mandatory)

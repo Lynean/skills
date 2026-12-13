@@ -2811,10 +2811,17 @@ def _build_graph_from_calls(
                     edges.append({"from": src, "to": nid, "label": wire_lbl, "feedback": True})
                     used_outputs.add((src, root))
             else:
-                # Only keep plain numeric literals on the left env rail (avoid cluttering with scope parameter wires)
+                # Keep declared subsystem IN parameters (so top-bar IN vars trace into the diagram)
+                # and plain numeric literals; drop unresolved local variables/expressions.
+                parent_params_raw = funcs.get(parent_fn, {}).get("params", [])
+                parent_param_names = {
+                    p.split("=")[0].split(":")[0].strip().lstrip("*&")
+                    for p in parent_params_raw
+                }
                 expr_clean = (expr_label or "").strip()
                 is_plain_num = bool(re.match(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[fFlLuU]*$|^0[xXbB][0-9a-fA-F]+[uUlL]*$", expr_clean))
-                if is_plain_num:
+                is_scope_in = root in parent_param_names
+                if is_plain_num or is_scope_in:
                     env_lbl = f"{expr_clean} → {dst_param}" if (dst_param and dst_param != expr_clean) else expr_clean
                     if (nid, env_lbl) not in seen_env:
                         seen_env.add((nid, env_lbl))

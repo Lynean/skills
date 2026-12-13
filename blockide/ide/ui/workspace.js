@@ -468,7 +468,7 @@ async function initWorkspaceControls(uiState) {
         collapsed: false,
       });
     }
-    const boxes = computeNodeBoxes(uiState);
+    const boxes = reflowBlockPositions(uiState);
     if (boxes) drawSignalWires(uiState, boxes);
   };
 

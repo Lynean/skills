@@ -666,9 +666,10 @@ function drawSignalWires(uiState, boxes) {
     const b = boxes[nid];
     const total = side === "in" ? inCounts[nid] : outCounts[nid];
     const idx = side === "in" ? inUsed[nid]++ : outUsed[nid]++;
-    const pad = 22;
     if (total <= 1) return b.y + Math.min(b.h / 2, 54);
-    const span = Math.min(b.h - pad * 2, 90);
+    const pad = 10;
+    const neededSpan = (total - 1) * 26;
+    const span = Math.max(Math.min(b.h - pad * 2, Math.max(96, neededSpan)), Math.min(b.h - 12, neededSpan));
     return b.y + pad + (span * idx) / (total - 1);
   };
 

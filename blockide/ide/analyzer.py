@@ -1952,11 +1952,17 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             cell_body = "\n".join(rl for _, rl in brace_inline_buf)
             out_vars: list[str] = []
             for _, rl in exec_lines:
-                dm = decl_var_pat.match(rl.strip())
+                srl = rl.strip()
+                dm = decl_var_pat.match(srl)
                 if dm:
                     for gidx in (3, 5):
                         if dm.group(gidx) and dm.group(gidx) not in out_vars and dm.group(gidx) not in ("err", "e", "i", "idx", "_"):
                             out_vars.append(dm.group(gidx))
+                # Also capture uninitialized C/C++ struct/local declarations (`FilteredTelemetry filtered;`)
+                if lang == "c":
+                    um = re.match(r"^(?:const\s+)?(?:struct\s+)?[A-Za-z_][\w:<>]*\s+\*?\s*([A-Za-z_]\w*)\s*;", srl)
+                    if um and um.group(1) not in out_vars and um.group(1) not in ("return", "break", "continue", "err", "e", "i", "idx", "_"):
+                        out_vars.append(um.group(1))
             out_vars = out_vars[:4]
             in_vars = [v for v in sorted(available_vars) if v not in out_vars and re.search(rf"\b{re.escape(v)}\b", cell_body)][:4]
             brace_inline_counter += 1
@@ -2037,6 +2043,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 return
             code_lines = [l for l in current_cell["lines"] if l.strip()]
             if not current_cell["had_call"] and len(code_lines) >= 2:
+                brace_inline_buf.clear()
                 cell_body = "\n".join(current_cell["lines"])
                 cid = f"{fname}__cell_{current_cell['index']}"
                 # Inputs: previously available variables referenced in this cell (capped at 4 for clean pins)
@@ -2097,8 +2104,8 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             if line.startswith("//") or line.startswith("/*") or line.startswith("#") or line.startswith("--"):
                 cm = cell_cmt_pat.match(line)
                 if cm:
-                    _flush_brace_inline()
                     _flush_inline_cell()
+                    _flush_brace_inline()
                     cell_counter += 1
                     cdesc = re.sub(r"\*/\s*$", "", cm.group(1) or "").strip() or f"Step {cell_counter}"
                     current_cell = {
@@ -2223,8 +2230,8 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                     raw_args = _split_args(arg_str)
                     _record_brace_call(callee, raw_args, [], in_loop, cur_guard, cur_guard_root, cur_is_err, loop_hdr_s=cur_loop_hdr)
 
-            # Buffer non-call executable lines into compact INLINE blocks (when not inside an uncalled @cell)
-            if not matched_call and (current_cell is None or current_cell["had_call"]):
+            # Buffer non-call executable lines into compact INLINE blocks (cleared if @cell finishes with no calls)
+            if not matched_call:
                 is_ctrl_only = bool(re.match(r"^(?:if\b|for\b|while\b|loop\b|else\b|try\b|catch\b|}\s*(?:else|catch)\b|return\s+[A-Za-z0-9_\"']+;?$)", line))
                 if not is_ctrl_only and line not in ("{", "}", "};", ");", ")", "]"):
                     brace_inline_buf.append((abs_ln, raw_line))
@@ -2780,10 +2787,14 @@ def _build_graph_from_calls(
                     edges.append({"from": src, "to": nid, "label": wire_lbl, "feedback": True})
                     used_outputs.add((src, root))
             else:
-                env_lbl = f"{expr_label} → {dst_param}" if (dst_param and dst_param != expr_label) else expr_label
-                if (nid, env_lbl) not in seen_env:
-                    seen_env.add((nid, env_lbl))
-                    env_inputs.append({"to": nid, "label": env_lbl})
+                # Only keep plain numeric literals on the left env rail (avoid cluttering with scope parameter wires)
+                expr_clean = (expr_label or "").strip()
+                is_plain_num = bool(re.match(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[fFlLuU]*$|^0[xXbB][0-9a-fA-F]+[uUlL]*$", expr_clean))
+                if is_plain_num:
+                    env_lbl = f"{expr_clean} → {dst_param}" if (dst_param and dst_param != expr_clean) else expr_clean
+                    if (nid, env_lbl) not in seen_env:
+                        seen_env.add((nid, env_lbl))
+                        env_inputs.append({"to": nid, "label": env_lbl})
 
         if c["inLoop"]:
             for o_idx, o in enumerate(c["outs"]):
@@ -2804,28 +2815,39 @@ def _build_graph_from_calls(
             src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
             producers[o] = (nid, src_port)
 
-    # Track which (nid, src_port) outputs are already consumed by downstream forward/feedback wires
+    # Track which (nid, src_port) outputs are already consumed by downstream forward/feedback/enable wires
     consumed_ports: set[tuple[str, str]] = set()
     for e in edges:
-        if e.get("storeRole") or e.get("enableEdge"):
+        if e.get("storeRole"):
             continue
         src_part = e["label"].split("→")[0].strip().split(".")[0].strip()
         consumed_ports.add((e["from"], src_part))
+
+    # Also treat variables referenced in early-return/guard checks (`if (!ok) return;`) as consumed locally
+    parent_body_txt = funcs.get(parent_fn, {}).get("code", "")
+    guard_checked_vars: set[str] = set()
+    if parent_body_txt:
+        for gm in re.finditer(r"\bif\s*\(\s*!?\s*([A-Za-z_]\w*)\b|\bif\s+(?:not\s+)?([A-Za-z_]\w*)\s*:", parent_body_txt):
+            gv = gm.group(1) or gm.group(2)
+            if gv:
+                guard_checked_vars.add(gv)
 
     for idx, c in enumerate(calls):
         nid = call_to_nid[idx]
         fn_outs = funcs.get(c["callee"], {}).get("outs", [])
         for o_idx, o in enumerate(c["outs"]):
-            if o in store_vars:
+            if o in store_vars or o in guard_checked_vars:
                 continue
-            if (nid, o) not in used_outputs:
-                src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
+            src_port = fn_outs[o_idx] if o_idx < len(fn_outs) else o
+            if (nid, o) not in used_outputs and (nid, src_port) not in consumed_ports:
                 if (nid, src_port) not in seen_final:
                     seen_final.add((nid, src_port))
                     final_outputs.append({"from": nid, "label": src_port})
         # Also emit green finalOutput arrows for declared @out pins even when the call-site didn't assign the return value
         for out_name in fn_outs:
             if out_name in store_vars:
+                continue
+            if any(o in guard_checked_vars for o in c["outs"]):
                 continue
             if (nid, out_name) not in consumed_ports and (nid, out_name) not in seen_final:
                 seen_final.add((nid, out_name))

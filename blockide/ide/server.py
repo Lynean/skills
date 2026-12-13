@@ -422,6 +422,8 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
             })
 
         if parsed.path == "/api/agent/chat":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             batch_items = body.get("batch") or []
             prompt_raw = (body.get("prompt") or "").strip()
             if not batch_items and not prompt_raw:

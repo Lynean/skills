@@ -749,6 +749,20 @@
     .canvas-note-card.collapsed .canvas-note-body { display: none; }
     .canvas-note-card.collapsed .canvas-note-head { border-bottom: none; border-radius: 7px; }
     .svg-wire.note-link { stroke: var(--accent); stroke-width: 1.4; stroke-dasharray: 4 3; opacity: 0.85; }
+    .block-presets {
+      display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; padding-top: 7px;
+      border-top: 1px dashed var(--chrome-border);
+    }
+    .block-preset-btn {
+      font-size: 10.5px; font-weight: 600; padding: 3px 8px; border-radius: 5px;
+      background: var(--chrome-surface); color: var(--accent);
+      border: 1px solid var(--chrome-border); cursor: pointer;
+    }
+    .block-preset-btn:hover { border-color: var(--accent); background: var(--chrome-bg); }
+    .agent-stream-status {
+      font-family: ui-monospace, monospace; font-size: 10.5px; color: var(--accent);
+      margin-top: 6px; padding-top: 4px; border-top: 1px dashed var(--chrome-border);
+    }
 
     /* Modal */
     .modal-backdrop {
@@ -821,6 +835,7 @@
       </div>
     </div>
 
+    <div class="pane-resizer" id="agentResizer" title="Drag to resize agent drawer"></div>
     <aside class="agent-pane" id="agentPane">
       <div class="agent-head">
         <strong style="font-size:12px;">Agent Chat</strong>
@@ -830,6 +845,7 @@
             <option value="gemini">gemini</option>
             <option value="codex">codex</option>
           </select>
+          <button id="btnAgentExpand" style="font-size:10.5px;padding:3px 7px;" title="Expand / compact agent drawer width">Expand</button>
           <button id="btnAgentReset" style="font-size:10.5px;padding:3px 7px;" title="Start a fresh agent session">New</button>
           <button id="btnAgentClose" style="font-size:10.5px;padding:3px 7px;">Close</button>
         </div>
@@ -844,12 +860,6 @@
       <div class="agent-ctx" id="agentCtxBar">
         <span id="agentCtxLabel">Scope: Whole project (click any block to target)</span>
         <button id="btnAgentClearCtx" style="display:none;font-size:10px;padding:1px 5px;">Clear</button>
-      </div>
-      <div class="agent-quick" id="agentQuickBar">
-        <button data-q="Explain what this block does and its inputs, outputs, and side effects.">Explain</button>
-        <button data-q="Add concise 1-line @cell comments to break this block into clear logical steps.">Split @cells</button>
-        <button data-q="Improve the @desc, @in, and @out comments on this block without changing executable code.">Edit comments</button>
-        <button data-q="Assign a clear @group tag to this block and its closely related helpers so they collapse cleanly.">Group related</button>
       </div>
       <div class="agent-log" id="agentLog">
         <div class="agent-msg assistant">Click any block or group to target it, queue as many changes across tabs/blocks as you want with "+ Queue", then click "Send Batch" to push everything to the CLI at once.</div>

@@ -202,8 +202,31 @@ function buildBlockCards(uiState, graph, layoutCols) {
         <div class="block-summary">
           <div class="block-title">${escHtml(n.title)}</div>
           <div style="font-size:10.5px;color:var(--chrome-muted);margin-top:4px;line-height:1.35;">${escHtml(memberPreview)}</div>
+          <div class="block-presets" style="margin-top:6px;padding-top:5px;">
+            <button class="block-preset-btn" data-preset="Explain how the blocks inside this @group work together, their shared dataflow, and side effects.">Explain Group</button>
+            <button class="block-preset-btn" data-preset="Refine or rename the @group tags on the blocks in this group so their architectural boundary is clearer without changing executable code.">Regroup</button>
+          </div>
         </div>`;
+      card.querySelectorAll(".block-preset-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (typeof window.__queueBlockPreset === "function") {
+            window.__queueBlockPreset({
+              nodeId: n.id,
+              blockKind: "group",
+              blockTitle: n.title,
+              blockFn: "",
+              filePath: "",
+              startLine: "",
+              endLine: "",
+              group: n.groupName,
+              scopeId: graph.id,
+            }, btn.dataset.preset);
+          }
+        });
+      });
       card.addEventListener("click", (e) => {
+        if (e.target.closest("button")) return;
         e.stopPropagation();
         const gKey = `${graph.id}::${n.groupName}`;
         uiState.expandedGroups[gKey] = true;
@@ -288,6 +311,27 @@ function buildBlockCards(uiState, graph, layoutCols) {
       ? `<div>${n.triggers.map((t) => `<span class="trigger-chip">TRIGGER: ${escHtml(t)}</span>`).join(" ")}</div>`
       : "";
 
+    const blockKindLabel = isInline ? "inline" : isSub ? "subsystem" : isLib ? "library" : "function";
+    const presetDefs = isLib
+      ? [
+          { label: "Explain", prompt: "Explain what this library call does here, its inputs, outputs, and any side effects." },
+        ]
+      : isInline
+      ? [
+          { label: "Explain", prompt: "Explain what this inline statement step does, what variables it reads/writes, and why it runs at this point." },
+          { label: "Rename @cell", prompt: "Add or improve a concise 1-line @cell comment directly above this inline statement block describing its step (do NOT use @desc/@in/@out on inline statements, and do not change executable code)." },
+          { label: "Extract Function", prompt: "Extract these inline statements into a well-named helper function with proper @desc, @in, and @out comments and call it from here." },
+        ]
+      : [
+          { label: "Explain", prompt: "Explain what this function block does, its inputs, outputs, and side effects." },
+          { label: "Split @cells", prompt: "Add concise 1-line @cell comments inside this function body to break it into clear logical steps without changing executable code." },
+          { label: "Edit @desc/@in/@out", prompt: "Add or improve the @desc, @in, and @out comments directly above this function definition without changing executable code." },
+          { label: "Group (@group)", prompt: "Assign a clear @group tag above this function and its closely related helpers so they collapse cleanly into a superblock." },
+        ];
+    const presetsHtml = `<div class="block-presets">${presetDefs.map((p) =>
+      `<button class="block-preset-btn" data-preset="${escHtml(p.prompt)}">${escHtml(p.label)}</button>`
+    ).join("")}</div>`;
+
     const stepHtml = n.stepOrder ? `<span class="step-badge">#${n.stepOrder}</span>` : "";
     card.innerHTML = `
       <div class="block-top-strip">
@@ -309,6 +353,7 @@ function buildBlockCards(uiState, graph, layoutCols) {
           <button class="exp-btn" data-action="cancel-edit" style="display:none;">Cancel</button>
           <button class="exp-btn" data-action="collapse">Collapse</button>
         </div>
+        ${presetsHtml}
         ${casesHtml}
         ${constsHtml}
         ${notesHtml}
@@ -346,6 +391,25 @@ function buildBlockCards(uiState, graph, layoutCols) {
         renderGraphPipeline(uiState, n.fn);
       });
     }
+    card.querySelectorAll(".block-preset-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (typeof window.__queueBlockPreset === "function") {
+          window.__queueBlockPreset({
+            nodeId: n.id,
+            blockKind: blockKindLabel,
+            blockTitle: n.title,
+            blockFn: n.fn || "",
+            filePath: fn.filePath || "",
+            startLine: fn.metaStartLine || fn.startLine || "",
+            endLine: fn.endLine || "",
+            group: n.group || fn.group || "",
+            scopeId: graph.id,
+          }, btn.dataset.preset);
+        }
+      });
+    });
+
     card.querySelector('[data-action="collapse"]').addEventListener("click", (e) => {
       e.stopPropagation();
       card.classList.remove("expanded");

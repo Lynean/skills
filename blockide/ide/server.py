@@ -456,6 +456,74 @@ def _read_cli_session_preview(cli_name: str, session_id: str, work_dir: Path, ma
     return msgs[-max_msgs:]
 
 
+def _find_blockide_skills() -> tuple[Path | None, list[Path]]:
+    """Locate BlockIDE skill directories (block-ide-transform / block-ide-code) so the CLI agent can read SKILL.md."""
+    candidates = [
+        ROOT.parent / ".agents" / "skills",
+        ROOT.parent,
+        ROOT / "skills",
+    ]
+    for base in candidates:
+        found = []
+        for sname in ("block-ide-transform", "block-ide-code"):
+            sm = base / sname / "SKILL.md"
+            if sm.is_file():
+                found.append(sm.resolve())
+        if found:
+            return base.resolve(), found
+    return None, []
+
+
+def _build_agent_prompt(batch_items: list[dict], prompt_raw: str, ctx: dict, skill_paths: list[Path]) -> str:
+    skill_line = ""
+    if skill_paths:
+        skill_line = "BlockIDE Skill Docs (accessible on disk for full rules):\n" + "\n".join(f"  - {p}" for p in skill_paths) + "\n"
+    tag_guide = (
+        "BlockIDE Comment Syntax (use `#` for Python, `//` for JS/TS/C/C++/Rust/Go):\n"
+        "  Above `def`/`class`/`function` (or its decorators): `@desc`, `@in name: type - desc`, `@out name: type - desc`, `@group Domain | Sub`, `@color blue|green|teal|purple|orange|red`\n"
+        "  Inside a function body (for inline statement blocks): `@cell Short step title`, `@if Guard description` (never `@desc/@in/@out` on inline statements)"
+    )
+    if batch_items:
+        lines_out = [
+            f"[BlockIDE Batch Request — {len(batch_items)} item(s)]",
+            "Process every item below in one pass. When edits to code or BlockIDE comments are requested, edit the files on disk directly — the IDE will automatically reload the diagram. Reply concisely in Markdown with a per-item summary.",
+            skill_line + tag_guide,
+            "",
+        ]
+        for idx, it in enumerate(batch_items, 1):
+            lines_out.append(f"### Item {idx}")
+            if it.get("tabName"):
+                lines_out.append(f"- Tab: {it['tabName']}")
+            if it.get("scopeId"):
+                lines_out.append(f"- Scope: {it['scopeId']}")
+            if it.get("blockKind"):
+                lines_out.append(f"- Block Kind: {it['blockKind']}")
+            if it.get("blockTitle"):
+                loc = f"{it.get('filePath', '')}:L{it.get('startLine', '')}-L{it.get('endLine', '')}" if it.get("filePath") else ""
+                lines_out.append(f"- Target Block: {it['blockTitle']} ({it.get('blockFn', '')}) {loc}".strip())
+            if it.get("group"):
+                lines_out.append(f"- Group: {it['group']}")
+            lines_out.append(f"- Request: {(it.get('prompt') or '').strip()}")
+            lines_out.append("")
+        return "\n".join(lines_out).strip()
+
+    ctx_lines = ["[BlockIDE UI Context]"]
+    if ctx.get("tabName"):
+        ctx_lines.append(f"Tab: {ctx['tabName']}")
+    if ctx.get("scopeId"):
+        ctx_lines.append(f"Active scope: {ctx['scopeId']}")
+    if ctx.get("blockKind"):
+        ctx_lines.append(f"Block Kind: {ctx['blockKind']}")
+    if ctx.get("blockTitle"):
+        loc = f"{ctx.get('filePath', '')}:L{ctx.get('startLine', '')}-L{ctx.get('endLine', '')}" if ctx.get("filePath") else ""
+        ctx_lines.append(f"Selected block: {ctx['blockTitle']} ({ctx.get('blockFn', '')}) {loc}".strip())
+    if ctx.get("group"):
+        ctx_lines.append(f"Group: {ctx['group']}")
+    ctx_lines.append(skill_line + tag_guide)
+    ctx_lines.append("Edit files on disk directly when requested; reply concisely in Markdown.")
+    return "\n".join(ctx_lines) + "\n\nUser request:\n" + prompt_raw
+
+
 def _native_pick(mode: str) -> list[str]:
     """Launch native Windows Explorer folder/file picker dialog in the foreground."""
     if os.name == "nt":
@@ -677,7 +745,8 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
                 "indexYaml": idx_text,
             })
 
-        if parsed.path == "/api/agent/chat":
+        if parsed.path in ("/api/agent/chat", "/api/agent/chat/stream"):
+            is_stream = parsed.path.endswith("/stream")
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
             batch_items = body.get("batch") or []
@@ -692,52 +761,8 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
             ctx = body.get("context") or {}
             session_id = (body.get("sessionId") or "").strip()
             allow_edits = bool(body.get("allowEdits", True))
-
-            tag_guide = (
-                "BlockIDE Comment Syntax (use `#` for Python, `//` for JS/TS/C/C++/Rust/Go):\n"
-                "  Place directly above `def`/`class`/`function` (or above its decorators):\n"
-                "  # @desc One-line summary of what this block does\n"
-                "  # @in param_name: type - Meaning\n"
-                "  # @out return_name: type - Meaning\n"
-                "  # @group Domain | Subgroup\n"
-                "  # @color blue|green|teal|purple|orange|red\n"
-                "  Inside a function body: `# @cell Short logical step title`, `# @if Guard description`"
-            )
-
-            if batch_items:
-                lines_out = [
-                    f"[BlockIDE Batch Request — {len(batch_items)} item(s)]",
-                    "Process every item below in one pass. When edits to code or BlockIDE comments are requested, edit the files on disk directly — the IDE will automatically reload the diagram. Reply concisely in Markdown with a per-item summary.",
-                    tag_guide,
-                    "",
-                ]
-                for idx, it in enumerate(batch_items, 1):
-                    lines_out.append(f"### Item {idx}")
-                    if it.get("tabName"):
-                        lines_out.append(f"- Tab: {it['tabName']}")
-                    if it.get("scopeId"):
-                        lines_out.append(f"- Scope: {it['scopeId']}")
-                    if it.get("blockTitle"):
-                        loc = f"{it.get('filePath', '')}:L{it.get('startLine', '')}-L{it.get('endLine', '')}" if it.get("filePath") else ""
-                        lines_out.append(f"- Target Block: {it['blockTitle']} ({it.get('blockFn', '')}) {loc}".strip())
-                    if it.get("group"):
-                        lines_out.append(f"- Group: {it['group']}")
-                    lines_out.append(f"- Request: {(it.get('prompt') or '').strip()}")
-                    lines_out.append("")
-                full_prompt = "\n".join(lines_out).strip()
-            else:
-                ctx_lines = ["[BlockIDE UI Context]"]
-                if ctx.get("tabName"):
-                    ctx_lines.append(f"Tab: {ctx['tabName']}")
-                if ctx.get("scopeId"):
-                    ctx_lines.append(f"Active scope: {ctx['scopeId']}")
-                if ctx.get("blockTitle"):
-                    loc = f"{ctx.get('filePath', '')}:L{ctx.get('startLine', '')}-L{ctx.get('endLine', '')}" if ctx.get("filePath") else ""
-                    ctx_lines.append(f"Selected block: {ctx['blockTitle']} ({ctx.get('blockFn', '')}) {loc}".strip())
-                if ctx.get("group"):
-                    ctx_lines.append(f"Group: {ctx['group']}")
-                ctx_lines.append("If the user asks to edit code, comments (@desc/@cell/@group/@if), split, or combine blocks, edit the file on disk directly — the IDE will automatically reload the diagram. Keep your reply concise.")
-                full_prompt = "\n".join(ctx_lines) + "\n\nUser request:\n" + prompt_raw
+            skills_dir, skill_paths = _find_blockide_skills()
+            full_prompt = _build_agent_prompt(batch_items, prompt_raw, ctx, skill_paths)
 
             cli_bin = shutil.which(cli_name)
             if not cli_bin:
@@ -747,9 +772,14 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
                 }, 400)
 
             if cli_name == "claude":
-                cmd = [cli_bin, "-p", full_prompt, "--output-format", "json"]
+                if is_stream:
+                    cmd = [cli_bin, "-p", full_prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+                else:
+                    cmd = [cli_bin, "-p", full_prompt, "--output-format", "json"]
                 if allow_edits:
                     cmd.extend(["--permission-mode", "acceptEdits"])
+                if skills_dir:
+                    cmd.extend(["--add-dir", str(skills_dir)])
                 if session_id:
                     cmd.extend(["--resume", session_id])
             elif cli_name == "gemini":
@@ -769,6 +799,91 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
                     cmd.append(full_prompt)
             else:
                 cmd = [cli_bin, "-p", full_prompt]
+
+            if is_stream:
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    def _emit(ev_obj: dict):
+                        chunk = ("data: " + json.dumps(ev_obj) + "\n\n").encode("utf-8")
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(work_dir),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                    )
+                    accum_text = []
+                    final_reply = ""
+                    new_sid = session_id
+                    if proc.stdout:
+                        for raw_line in proc.stdout:
+                            line = raw_line.rstrip("\r\n")
+                            if not line:
+                                continue
+                            if cli_name == "claude" and line.startswith("{"):
+                                try:
+                                    ev = json.loads(line)
+                                except Exception:
+                                    continue
+                                if ev.get("session_id") and ev.get("session_id") != new_sid:
+                                    new_sid = ev["session_id"]
+                                    _emit({"type": "session", "sessionId": new_sid})
+                                etype = ev.get("type")
+                                if etype == "stream_event":
+                                    inner = ev.get("event") or {}
+                                    itype = inner.get("type")
+                                    if itype == "content_block_delta":
+                                        delta = inner.get("delta") or {}
+                                        if delta.get("type") == "text_delta" and delta.get("text"):
+                                            accum_text.append(delta["text"])
+                                            _emit({"type": "delta", "text": delta["text"]})
+                                    elif itype == "content_block_start":
+                                        cb = inner.get("content_block") or {}
+                                        if cb.get("type") == "tool_use" and cb.get("name"):
+                                            _emit({"type": "status", "text": f"Running tool: {cb['name']}..."})
+                                elif etype == "result":
+                                    final_reply = ev.get("result") or "".join(accum_text)
+                                    if ev.get("session_id"):
+                                        new_sid = ev["session_id"]
+                            else:
+                                accum_text.append(line + "\n")
+                                _emit({"type": "delta", "text": line + "\n"})
+
+                    stderr_txt = proc.stderr.read().strip() if proc.stderr else ""
+                    rc = proc.wait()
+                    reply_out = (final_reply or "".join(accum_text)).strip() or stderr_txt or "(no output)"
+                    _emit({
+                        "type": "done",
+                        "ok": rc == 0,
+                        "reply": reply_out,
+                        "sessionId": new_sid,
+                        "cli": cli_name,
+                        "shouldReload": rc == 0,
+                        "error": "" if rc == 0 else (stderr_txt or f"Exited with code {rc}"),
+                    })
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                except Exception as exc:
+                    try:
+                        self.wfile.write(("data: " + json.dumps({"type": "done", "ok": False, "error": str(exc)}) + "\n\n").encode("utf-8"))
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                return
 
             try:
                 proc = subprocess.run(

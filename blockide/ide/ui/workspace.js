@@ -485,6 +485,7 @@ async function initWorkspaceControls(uiState) {
       tabName: getActiveTabName(),
       scopeId: c.scopeId || (uiState.currentGraph ? uiState.currentGraph.id : ""),
       nodeId: c.nodeId || "",
+      blockKind: c.blockKind || "",
       blockTitle: c.blockTitle || "",
       blockFn: c.blockFn || "",
       filePath: c.filePath || "",
@@ -575,12 +576,12 @@ async function initWorkspaceControls(uiState) {
       return `${i + 1}. [${tgt}] ${it.prompt}`;
     }).join("\n");
     appendAgentMsg(summaryText, "user");
-    const pendingEl = appendAgentMsg(`Running agent on ${payloadBatch.length} item(s)...`, "assistant");
+    const pendingEl = appendAgentMsg(`Streaming from ${agentCliSelect ? agentCliSelect.value : "claude"}...`, "assistant");
     btnAgentSend.disabled = true;
     try {
       const cwd = getActiveWorkDir();
       const allowEditsEl = document.getElementById("agentAllowEdits");
-      const resp = await fetch("/api/agent/chat", {
+      const resp = await fetch("/api/agent/chat/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -591,7 +592,57 @@ async function initWorkspaceControls(uiState) {
           allowEdits: allowEditsEl ? allowEditsEl.checked : true,
         }),
       });
-      const data = await resp.json();
+      if (!resp.ok || !resp.body) {
+        const errJson = await resp.json().catch(() => ({}));
+        throw new Error(errJson.error || `HTTP ${resp.status}`);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      let streamText = "";
+      let streamStatus = "";
+      let doneData = null;
+
+      const renderStreamProgress = () => {
+        if (!pendingEl) return;
+        const mdHtml = streamText
+          ? `<div class="agent-md">${typeof renderAgentMarkdown === "function" ? renderAgentMarkdown(streamText) : escHtml(streamText)}</div>`
+          : `<div class="agent-md" style="opacity:0.7;">Thinking...</div>`;
+        const stHtml = streamStatus ? `<div class="agent-stream-status">${escHtml(streamStatus)}</div>` : "";
+        pendingEl.innerHTML = mdHtml + stHtml;
+        if (agentLog) agentLog.scrollTop = agentLog.scrollHeight;
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sepIdx;
+        while ((sepIdx = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, sepIdx);
+          buf = buf.slice(sepIdx + 2);
+          const dataLine = frame.split("\n").find((l) => l.startsWith("data: "));
+          if (!dataLine) continue;
+          let ev;
+          try { ev = JSON.parse(dataLine.slice(6)); } catch { continue; }
+          if (ev.type === "session" && ev.sessionId) {
+            agentSessionId = ev.sessionId;
+            updateSessionBadge();
+          } else if (ev.type === "delta" && ev.text) {
+            streamText += ev.text;
+            streamStatus = "";
+            renderStreamProgress();
+          } else if (ev.type === "status" && ev.text) {
+            streamStatus = ev.text;
+            renderStreamProgress();
+          } else if (ev.type === "done") {
+            doneData = ev;
+          }
+        }
+      }
+
+      const data = doneData || { ok: true, reply: streamText || "(done)", sessionId: agentSessionId, shouldReload: true };
       if (data.sessionId) {
         agentSessionId = data.sessionId;
         updateSessionBadge();
@@ -602,7 +653,7 @@ async function initWorkspaceControls(uiState) {
         nodeId: primaryItem.nodeId || "",
         title: primaryItem.blockTitle || primaryItem.group || primaryItem.scopeId || "Explanation",
       };
-      const replyStr = data.ok ? (data.reply || "(done)") : (data.error || data.reply || "Agent failed");
+      const replyStr = data.ok ? (data.reply || streamText || "(done)") : (data.error || data.reply || "Agent failed");
       if (pendingEl) {
         setAssistantMsgContent(pendingEl, replyStr, !data.ok, data.ok ? pinMeta : null);
       }
@@ -625,17 +676,71 @@ async function initWorkspaceControls(uiState) {
       btnAgentSend.disabled = false;
     }
   };
+
+  const agentResizer = document.getElementById("agentResizer");
+  const btnAgentExpand = document.getElementById("btnAgentExpand");
+  const syncAgentResizerVis = () => {
+    if (agentResizer && agentPane) agentResizer.classList.toggle("visible", agentPane.classList.contains("visible"));
+  };
+  const openAgentDrawer = async () => {
+    if (!agentPane) return;
+    const wasOpen = agentPane.classList.contains("visible");
+    agentPane.classList.add("visible");
+    syncAgentResizerVis();
+    updateAgentContextChip(uiState);
+    if (!wasOpen) {
+      try {
+        const st = await (await fetch("/api/agent/status")).json();
+        if (st.ok && st.default && agentCliSelect && !agentSessionId) agentCliSelect.value = st.default;
+      } catch {}
+      await refreshAgentSessions();
+    }
+  };
+  window.__queueBlockPreset = async (ctxObj, promptText) => {
+    uiState.selectedBlockContext = ctxObj;
+    await openAgentDrawer();
+    queueAgentPrompt(promptText);
+  };
+
+  if (agentResizer && agentPane) {
+    let rDragging = false, rStartX = 0, rStartW = 380;
+    agentResizer.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      rDragging = true;
+      rStartX = e.clientX;
+      rStartW = agentPane.getBoundingClientRect().width;
+      agentResizer.setPointerCapture(e.pointerId);
+    });
+    agentResizer.addEventListener("pointermove", (e) => {
+      if (!rDragging) return;
+      const newW = Math.max(280, Math.min(window.innerWidth * 0.78, rStartW + (rStartX - e.clientX)));
+      agentPane.style.width = `${Math.round(newW)}px`;
+    });
+    agentResizer.addEventListener("pointerup", () => { rDragging = false; });
+  }
+  if (btnAgentExpand && agentPane) {
+    btnAgentExpand.addEventListener("click", () => {
+      const expanded = agentPane.dataset.expanded === "1";
+      if (expanded) {
+        agentPane.dataset.expanded = "0";
+        agentPane.style.width = "380px";
+        btnAgentExpand.textContent = "Expand";
+      } else {
+        agentPane.dataset.expanded = "1";
+        agentPane.style.width = `${Math.round(window.innerWidth * 0.52)}px`;
+        btnAgentExpand.textContent = "Compact";
+      }
+    });
+  }
+
   const btnAgent = document.getElementById("btnAgent");
   if (btnAgent && agentPane) {
     btnAgent.addEventListener("click", async () => {
-      agentPane.classList.toggle("visible");
-      updateAgentContextChip(uiState);
       if (agentPane.classList.contains("visible")) {
-        try {
-          const st = await (await fetch("/api/agent/status")).json();
-          if (st.ok && st.default && agentCliSelect && !agentSessionId) agentCliSelect.value = st.default;
-        } catch {}
-        await refreshAgentSessions();
+        agentPane.classList.remove("visible");
+        syncAgentResizerVis();
+      } else {
+        await openAgentDrawer();
       }
     });
   }
@@ -677,7 +782,7 @@ async function initWorkspaceControls(uiState) {
     });
   }
   const btnAgentClose = document.getElementById("btnAgentClose");
-  if (btnAgentClose && agentPane) btnAgentClose.addEventListener("click", () => agentPane.classList.remove("visible"));
+  if (btnAgentClose && agentPane) btnAgentClose.addEventListener("click", () => { agentPane.classList.remove("visible"); syncAgentResizerVis(); });
   const btnAgentReset = document.getElementById("btnAgentReset");
   if (btnAgentReset) {
     btnAgentReset.addEventListener("click", () => {
@@ -703,9 +808,6 @@ async function initWorkspaceControls(uiState) {
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); queueAgentPrompt(); }
     });
   }
-  document.querySelectorAll("#agentQuickBar button").forEach((b) => {
-    b.addEventListener("click", () => queueAgentPrompt(b.dataset.q || ""));
-  });
 
   document.getElementById("btnTheme").addEventListener("click", () => applyUiTheme(uiState, isDarkTheme() ? "light" : "dark"));
   document.getElementById("btnZoomIn").addEventListener("click", () => applyZoom(uiState.zoomLevel + 0.14));

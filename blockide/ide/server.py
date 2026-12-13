@@ -481,7 +481,7 @@ def _build_agent_prompt(batch_items: list[dict], prompt_raw: str, ctx: dict, ski
     tag_guide = (
         "BlockIDE Comment Syntax (use `#` for Python, `//` for JS/TS/C/C++/Rust/Go):\n"
         "  Above `def`/`class`/`function` (or its decorators): `@desc`, `@in name: type - desc`, `@out name: type - desc`, `@group Domain | Sub`, `@color blue|green|teal|purple|orange|red`\n"
-        "  Inside a function body (for inline statement blocks): `@cell Short step title`, `@if Guard description` (never `@desc/@in/@out` on inline statements)"
+        "  Inside a function body (for inline statement blocks): `@cell Short step title`, `@if Guard description` (never `@desc/@in/@out` on inline statements; always place `@cell` directly BEFORE any enclosing `if`/`for`/`while` header, not inside its body)"
     )
     if batch_items:
         lines_out = [

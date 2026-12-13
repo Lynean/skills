@@ -217,7 +217,8 @@ def _extract_inline_comment_title(lines: list[str], start_line_1based: int, comm
     checked = 0
     cell_re = re.compile(r"^(?://|#|/\*|--)\s*@cell\b[:\s-]*(.*)$", re.I)
     plain_re = re.compile(r"^(?://|#|/\*|--)\s*(.*)$")
-    while idx >= 0 and checked < 3:
+    skipped_ctrl = False
+    while idx >= 0 and checked < 4:
         s = lines[idx].strip()
         if not s:
             idx -= 1
@@ -234,6 +235,11 @@ def _extract_inline_comment_title(lines: list[str], start_line_1based: int, comm
             # Ignore other BlockIDE tags (@if, @desc, @in, etc.) and decorative divider lines
             if txt and not txt.startswith("@") and not re.match(r"^[-=*#/_ ]+$", txt):
                 return txt[:72]
+            idx -= 1
+            continue
+        # Look past an enclosing `if (...) {` / `if ...:` line so `@cell` placed BEFORE `if` is picked up
+        if not skipped_ctrl and re.match(r"^(?:if\b|else\b|for\b|while\b|}\s*else\b)", s):
+            skipped_ctrl = True
             idx -= 1
             continue
         break
@@ -1982,6 +1988,10 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                     for gidx in (3, 5):
                         if dm.group(gidx) and dm.group(gidx) not in out_vars and dm.group(gidx) not in ("err", "e", "i", "idx", "_"):
                             out_vars.append(dm.group(gidx))
+                # Also capture bare assignments (`targetX = hit.x;`)
+                bm_out = re.match(r"^([A-Za-z_]\w*)\s*=(?!=)", srl)
+                if bm_out and bm_out.group(1) not in out_vars and bm_out.group(1) not in ("return", "if", "for", "while", "else", "err", "e", "i", "idx", "_"):
+                    out_vars.append(bm_out.group(1))
                 # Also capture uninitialized C/C++ struct/local declarations (`FilteredTelemetry filtered;`)
                 if lang == "c":
                     um = re.match(r"^(?:const\s+)?(?:struct\s+)?[A-Za-z_][\w:<>]*\s+\*?\s*([A-Za-z_]\w*)\s*;", srl)
@@ -1992,6 +2002,9 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             brace_inline_counter += 1
             cid = f"{fname}__step_{brace_inline_counter}"
             cmt_title = _extract_inline_comment_title(brace_file_lines.get(parent_meta.get("filePath") or parent_meta.get("file", ""), []), s_ln, comment_prefix)
+            if not cmt_title and current_cell is not None and current_cell.get("desc") and not current_cell.get("used_title"):
+                cmt_title = current_cell["desc"][:72]
+                current_cell["used_title"] = True
             title = cmt_title or (f"Set {', '.join(out_vars[:2])}" if out_vars else f"Inline Step {brace_inline_counter}")
             desc = cmt_title or f"Inline statements (L{s_ln}-L{e_ln}) inside {fname}()."
             funcs[cid] = {
@@ -2033,6 +2046,8 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 "isError": err_flag,
             })
             available_vars.update(out_vars)
+            if current_cell is not None:
+                current_cell["had_call"] = True
             brace_inline_buf.clear()
 
         def _record_brace_call(callee: str, raw_args: list[str], outs: list[str], in_loop_flag: bool, g_lbl: str, g_root: str, err_flag: bool, loop_hdr_s: str = "") -> None:

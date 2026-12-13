@@ -650,11 +650,26 @@
     .agent-msg.user { background: rgba(56, 189, 248, 0.12); align-self: flex-end; max-width: 92%; }
     .agent-msg.assistant { background: var(--chrome-bg); align-self: flex-start; max-width: 96%; }
     .agent-msg.err { border-color: #ef4444; color: #f87171; }
-    .agent-foot {
-      display: flex; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--chrome-border); background: var(--chrome-bg);
+    .agent-queue {
+      max-height: 155px; overflow-y: auto; padding: 6px 10px; display: none; flex-direction: column; gap: 5px;
+      border-top: 1px solid var(--chrome-border); background: rgba(56, 189, 248, 0.05);
     }
+    .agent-queue.has-items { display: flex; }
+    .agent-q-item {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 6px;
+      padding: 5px 7px; border-radius: 6px; border: 1px solid var(--chrome-border);
+      background: var(--chrome-surface); font-size: 11px;
+    }
+    .agent-q-meta {
+      font-family: ui-monospace, monospace; font-size: 10px; color: var(--accent); margin-bottom: 2px;
+    }
+    .agent-foot {
+      display: flex; flex-direction: column; gap: 6px; padding: 8px 10px;
+      border-top: 1px solid var(--chrome-border); background: var(--chrome-bg);
+    }
+    .agent-foot-actions { display: flex; gap: 6px; justify-content: flex-end; }
     .agent-foot textarea {
-      flex: 1; height: 54px; resize: none; padding: 6px 8px; border-radius: 6px;
+      width: 100%; height: 52px; resize: none; padding: 6px 8px; border-radius: 6px;
       background: var(--chrome-surface); color: var(--chrome-text);
       border: 1px solid var(--chrome-border); font-family: inherit; font-size: 12px; outline: none;
     }
@@ -755,11 +770,15 @@
         <button data-q="Assign a clear @group tag to this block and its closely related helpers so they collapse cleanly.">Group related</button>
       </div>
       <div class="agent-log" id="agentLog">
-        <div class="agent-msg assistant">Click any block on the canvas to target it, then ask for an explanation or code/comment edit. File changes reload the diagram automatically.</div>
+        <div class="agent-msg assistant">Click any block or group to target it, queue as many changes across tabs/blocks as you want with "+ Queue", then click "Send Batch" to push everything to the CLI at once.</div>
       </div>
+      <div class="agent-queue" id="agentQueue"></div>
       <div class="agent-foot">
-        <textarea id="agentInput" placeholder="Ask agent to explain, edit comments, split @cells, or refactor... (Ctrl+Enter to send)"></textarea>
-        <button id="btnAgentSend" class="primary" style="align-self:stretch;">Send</button>
+        <textarea id="agentInput" placeholder="Type change or question for selected block... (Ctrl+Enter to queue)"></textarea>
+        <div class="agent-foot-actions">
+          <button id="btnAgentQueue" title="Add prompt tied to current block/group/tab to batch queue">+ Queue</button>
+          <button id="btnAgentSend" class="primary">Send</button>
+        </div>
       </div>
     </aside>
 

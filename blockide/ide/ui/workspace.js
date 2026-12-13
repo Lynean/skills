@@ -311,13 +311,72 @@ async function initWorkspaceControls(uiState) {
       if (uiState.currentGraph) renderGraphPipeline(uiState, uiState.currentGraph.id);
     });
   }
-  // Agent Chat Drawer wiring (direct local CLI runner with automatic diagram reload)
+  // Agent Chat Drawer wiring (batch prompt queue + direct local CLI runner with automatic diagram reload)
   let agentSessionId = "";
+  const agentBatch = [];
   const agentPane = document.getElementById("agentPane");
   const agentLog = document.getElementById("agentLog");
+  const agentQueueEl = document.getElementById("agentQueue");
   const agentInput = document.getElementById("agentInput");
   const agentCliSelect = document.getElementById("agentCliSelect");
+  const btnAgentQueue = document.getElementById("btnAgentQueue");
   const btnAgentSend = document.getElementById("btnAgentSend");
+
+  const getActiveTabName = () => {
+    const tab = (uiState.currentWorkspaceTabs || [])[uiState.activeTabIdx];
+    if (tab && tab.name) return tab.name;
+    const proj = uiState.projects && uiState.projects[uiState.currentProjectId];
+    return (proj && proj.name) || "";
+  };
+  const buildCurrentContextItem = (promptText) => {
+    const c = uiState.selectedBlockContext || {};
+    return {
+      prompt: promptText,
+      tabName: getActiveTabName(),
+      scopeId: c.scopeId || (uiState.currentGraph ? uiState.currentGraph.id : ""),
+      blockTitle: c.blockTitle || "",
+      blockFn: c.blockFn || "",
+      filePath: c.filePath || "",
+      startLine: c.startLine || "",
+      endLine: c.endLine || "",
+      group: c.group || "",
+    };
+  };
+  const renderAgentQueue = () => {
+    if (!agentQueueEl || !btnAgentSend) return;
+    if (agentBatch.length === 0) {
+      agentQueueEl.classList.remove("has-items");
+      agentQueueEl.innerHTML = "";
+      btnAgentSend.textContent = "Send";
+      return;
+    }
+    agentQueueEl.classList.add("has-items");
+    btnAgentSend.textContent = `Send Batch (${agentBatch.length})`;
+    agentQueueEl.innerHTML = agentBatch.map((it, idx) => {
+      const loc = it.filePath && it.startLine ? `${it.filePath.split(/[\\/]/).pop()}:L${it.startLine}-L${it.endLine}` : "";
+      const metaParts = [it.tabName, it.scopeId, it.blockTitle || it.group || "Whole scope", loc].filter(Boolean);
+      return `<div class="agent-q-item">
+        <div style="min-width:0;flex:1;">
+          <div class="agent-q-meta">#${idx + 1} · ${escHtml(metaParts.join(" · "))}</div>
+          <div>${escHtml(it.prompt)}</div>
+        </div>
+        <button data-qrm="${idx}" style="font-size:10px;padding:1px 5px;flex-shrink:0;" title="Remove from batch">x</button>
+      </div>`;
+    }).join("");
+    agentQueueEl.querySelectorAll("button[data-qrm]").forEach((b) => {
+      b.addEventListener("click", () => {
+        agentBatch.splice(Number(b.dataset.qrm), 1);
+        renderAgentQueue();
+      });
+    });
+  };
+  const queueAgentPrompt = (overrideText = "") => {
+    const txt = (overrideText || (agentInput ? agentInput.value : "")).trim();
+    if (!txt) return;
+    if (!overrideText && agentInput) agentInput.value = "";
+    agentBatch.push(buildCurrentContextItem(txt));
+    renderAgentQueue();
+  };
   const appendAgentMsg = (text, cls) => {
     if (!agentLog) return;
     const div = document.createElement("div");
@@ -327,24 +386,33 @@ async function initWorkspaceControls(uiState) {
     agentLog.scrollTop = agentLog.scrollHeight;
     return div;
   };
-  const sendAgentPrompt = async (overrideText = "") => {
-    const prompt = (overrideText || (agentInput ? agentInput.value : "")).trim();
-    if (!prompt || !btnAgentSend) return;
-    if (!overrideText && agentInput) agentInput.value = "";
-    appendAgentMsg(prompt, "user");
-    const pendingEl = appendAgentMsg("Running agent...", "assistant");
+  const sendAgentBatchOrPrompt = async () => {
+    if (!btnAgentSend) return;
+    const typed = (agentInput ? agentInput.value : "").trim();
+    if (typed) {
+      agentBatch.push(buildCurrentContextItem(typed));
+      if (agentInput) agentInput.value = "";
+    }
+    if (agentBatch.length === 0) return;
+    const payloadBatch = agentBatch.splice(0, agentBatch.length);
+    renderAgentQueue();
+
+    const summaryText = payloadBatch.map((it, i) => {
+      const tgt = it.blockTitle || it.group || it.scopeId || "scope";
+      return `${i + 1}. [${tgt}] ${it.prompt}`;
+    }).join("\n");
+    appendAgentMsg(summaryText, "user");
+    const pendingEl = appendAgentMsg(`Running agent on ${payloadBatch.length} item(s)...`, "assistant");
     btnAgentSend.disabled = true;
     try {
       const cwd = (uiState.currentLocalPaths && uiState.currentLocalPaths[0]) || "";
-      const ctx = uiState.selectedBlockContext || { scopeId: uiState.currentGraph ? uiState.currentGraph.id : "" };
       const resp = await fetch("/api/agent/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          prompt,
+          batch: payloadBatch,
           cli: agentCliSelect ? agentCliSelect.value : "claude",
           cwd,
-          context: ctx,
           sessionId: agentSessionId,
         }),
       });
@@ -354,9 +422,15 @@ async function initWorkspaceControls(uiState) {
         pendingEl.textContent = data.ok ? (data.reply || "(done)") : (data.error || data.reply || "Agent failed");
         if (!data.ok) pendingEl.classList.add("err");
       }
-      if (data.ok && data.shouldReload && uiState.currentLocalPaths && uiState.currentLocalPaths.length) {
+      if (data.ok && data.shouldReload) {
         const curScope = uiState.currentGraph ? uiState.currentGraph.id : "";
-        await openLocalDiskPath(uiState, uiState.currentLocalPaths[0]);
+        if (uiState.currentLocalPaths && uiState.currentLocalPaths.length) {
+          await openLocalDiskPath(uiState, uiState.currentLocalPaths[0]);
+        } else if (uiState.currentProjectId && uiState.projects[uiState.currentProjectId]) {
+          const fresh = await (await fetch("/api/projects")).json();
+          uiState.projects = fresh;
+          selectBuiltInProject(uiState, uiState.currentProjectId);
+        }
         if (curScope && uiState.currentAnalysis && uiState.currentAnalysis.graphs[curScope]) {
           uiState.navStack = [uiState.currentAnalysis.entry];
           if (curScope !== uiState.currentAnalysis.entry) uiState.navStack.push(curScope);
@@ -389,6 +463,8 @@ async function initWorkspaceControls(uiState) {
   if (btnAgentReset) {
     btnAgentReset.addEventListener("click", () => {
       agentSessionId = "";
+      agentBatch.length = 0;
+      renderAgentQueue();
       if (agentLog) agentLog.innerHTML = `<div class="agent-msg assistant">Started a fresh agent session.</div>`;
     });
   }
@@ -399,14 +475,15 @@ async function initWorkspaceControls(uiState) {
       updateAgentContextChip(uiState);
     });
   }
-  if (btnAgentSend) btnAgentSend.addEventListener("click", () => sendAgentPrompt());
+  if (btnAgentQueue) btnAgentQueue.addEventListener("click", () => queueAgentPrompt());
+  if (btnAgentSend) btnAgentSend.addEventListener("click", () => sendAgentBatchOrPrompt());
   if (agentInput) {
     agentInput.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); sendAgentPrompt(); }
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); queueAgentPrompt(); }
     });
   }
   document.querySelectorAll("#agentQuickBar button").forEach((b) => {
-    b.addEventListener("click", () => sendAgentPrompt(b.dataset.q || ""));
+    b.addEventListener("click", () => queueAgentPrompt(b.dataset.q || ""));
   });
 
   document.getElementById("btnTheme").addEventListener("click", () => applyUiTheme(uiState, isDarkTheme() ? "light" : "dark"));

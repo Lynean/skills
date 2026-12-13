@@ -422,9 +422,10 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
             })
 
         if parsed.path == "/api/agent/chat":
+            batch_items = body.get("batch") or []
             prompt_raw = (body.get("prompt") or "").strip()
-            if not prompt_raw:
-                return self._send_json({"ok": False, "error": "Empty prompt."}, 400)
+            if not batch_items and not prompt_raw:
+                return self._send_json({"ok": False, "error": "Empty prompt and empty batch."}, 400)
             cli_name = (body.get("cli") or "claude").strip().lower()
             req_cwd = (body.get("cwd") or "").strip()
             work_dir = Path(req_cwd) if req_cwd and Path(req_cwd).exists() else ROOT
@@ -433,16 +434,39 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
             ctx = body.get("context") or {}
             session_id = (body.get("sessionId") or "").strip()
 
-            ctx_lines = ["[BlockIDE UI Context]"]
-            if ctx.get("scopeId"):
-                ctx_lines.append(f"Active scope: {ctx['scopeId']}")
-            if ctx.get("blockTitle"):
-                loc = f"{ctx.get('filePath', '')}:L{ctx.get('startLine', '')}-L{ctx.get('endLine', '')}" if ctx.get("filePath") else ""
-                ctx_lines.append(f"Selected block: {ctx['blockTitle']} ({ctx.get('blockFn', '')}) {loc}".strip())
-            if ctx.get("group"):
-                ctx_lines.append(f"Group: {ctx['group']}")
-            ctx_lines.append("If the user asks to edit code, comments (@desc/@cell/@group/@if), split, or combine blocks, edit the file on disk directly — the IDE will automatically reload the diagram. Keep your reply concise.")
-            full_prompt = "\n".join(ctx_lines) + "\n\nUser request:\n" + prompt_raw
+            if batch_items:
+                lines_out = [
+                    f"[BlockIDE Batch Request — {len(batch_items)} item(s)]",
+                    "Process every item below in one pass. When edits to code or BlockIDE comments (@desc/@in/@out/@cell/@group/@if) are requested, edit the files on disk directly — the IDE will automatically reload the diagram. Reply concisely with a per-item summary.",
+                    "",
+                ]
+                for idx, it in enumerate(batch_items, 1):
+                    lines_out.append(f"### Item {idx}")
+                    if it.get("tabName"):
+                        lines_out.append(f"- Tab: {it['tabName']}")
+                    if it.get("scopeId"):
+                        lines_out.append(f"- Scope: {it['scopeId']}")
+                    if it.get("blockTitle"):
+                        loc = f"{it.get('filePath', '')}:L{it.get('startLine', '')}-L{it.get('endLine', '')}" if it.get("filePath") else ""
+                        lines_out.append(f"- Target Block: {it['blockTitle']} ({it.get('blockFn', '')}) {loc}".strip())
+                    if it.get("group"):
+                        lines_out.append(f"- Group: {it['group']}")
+                    lines_out.append(f"- Request: {(it.get('prompt') or '').strip()}")
+                    lines_out.append("")
+                full_prompt = "\n".join(lines_out).strip()
+            else:
+                ctx_lines = ["[BlockIDE UI Context]"]
+                if ctx.get("tabName"):
+                    ctx_lines.append(f"Tab: {ctx['tabName']}")
+                if ctx.get("scopeId"):
+                    ctx_lines.append(f"Active scope: {ctx['scopeId']}")
+                if ctx.get("blockTitle"):
+                    loc = f"{ctx.get('filePath', '')}:L{ctx.get('startLine', '')}-L{ctx.get('endLine', '')}" if ctx.get("filePath") else ""
+                    ctx_lines.append(f"Selected block: {ctx['blockTitle']} ({ctx.get('blockFn', '')}) {loc}".strip())
+                if ctx.get("group"):
+                    ctx_lines.append(f"Group: {ctx['group']}")
+                ctx_lines.append("If the user asks to edit code, comments (@desc/@cell/@group/@if), split, or combine blocks, edit the file on disk directly — the IDE will automatically reload the diagram. Keep your reply concise.")
+                full_prompt = "\n".join(ctx_lines) + "\n\nUser request:\n" + prompt_raw
 
             cli_bin = shutil.which(cli_name)
             if not cli_bin:

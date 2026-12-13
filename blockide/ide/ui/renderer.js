@@ -729,11 +729,12 @@ function drawSignalWires(uiState, boxes) {
     if (!loopBuckets[lKey]) loopBuckets[lKey] = [];
     loopBuckets[lKey].push({ id: n.id, box: boxes[n.id] });
   });
+  const loopPillBounds = [];
   Object.entries(loopBuckets).forEach(([lHeader, items]) => {
-    const lx1 = Math.min(...items.map((c) => c.box.x)) - 12;
-    const ly1 = Math.min(...items.map((c) => c.box.y)) - 10;
-    const lx2 = Math.max(...items.map((c) => c.box.x + c.box.w)) + 12;
-    const ly2 = Math.max(...items.map((c) => c.box.y + c.box.h)) + 26;
+    const lx1 = Math.min(...items.map((c) => c.box.x)) - 14;
+    const ly1 = Math.min(...items.map((c) => c.box.y)) - 12;
+    const lx2 = Math.max(...items.map((c) => c.box.x + c.box.w)) + 14;
+    const ly2 = Math.max(...items.map((c) => c.box.y + c.box.h)) + 42;
     const lblText = `LOOP: ${lHeader}`;
     const pillW = Math.max(96, lblText.length * 6.3 + 14);
     const boxW = Math.max(40, lx2 - lx1, pillW + 16);
@@ -751,6 +752,7 @@ function drawSignalWires(uiState, boxes) {
       x: lx1 + 14, y: ly2 - 9, class: "loop-label",
       fill: dark ? "#f3e8ff" : "#581c87", "font-size": 10, "font-weight": 700,
     }, lblText));
+    loopPillBounds.push({ x1: lx1 + 5, y1: ly2 - 23, x2: lx1 + 11 + pillW, y2: ly2 - 1 });
   });
 
   const bundleEdges = (rawEdges) => {
@@ -806,7 +808,10 @@ function drawSignalWires(uiState, boxes) {
   };
 
   const placedPins = [];
-  const blockBounds = Object.values(boxes).map((b) => ({ x1: b.x - 3, y1: b.y - 3, x2: b.x + b.w + 3, y2: b.y + b.h + 3 }));
+  const blockBounds = [
+    ...Object.values(boxes).map((b) => ({ x1: b.x - 3, y1: b.y - 3, x2: b.x + b.w + 3, y2: b.y + b.h + 3 })),
+    ...loopPillBounds,
+  ];
 
   const placePinGroup = (x, y, items, cls, alignCls, wireKey, fromId = "", toId = "", clickable = true) => {
     const estW = items.reduce((acc, it) => acc + Math.max(30, it.text.length * 6.8 + 16), 0) + Math.max(0, items.length - 1) * 4;

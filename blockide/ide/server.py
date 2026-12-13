@@ -8,6 +8,7 @@ import http.server
 import importlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -294,6 +295,167 @@ def _analyze_local_paths(paths: list[Path]) -> dict:
     }
 
 
+def _encode_claude_project_dir(work_dir: Path) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "-", str(work_dir.resolve()))
+
+
+def _extract_claude_first_prompt(jsonl_path: Path) -> str:
+    try:
+        with jsonl_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(80):
+                line = fh.readline()
+                if not line:
+                    break
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("type") == "user":
+                    msg = obj.get("message") or {}
+                    content = msg.get("content")
+                    text = ""
+                    if isinstance(content, str):
+                        text = content
+                    elif isinstance(content, list):
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") == "text" and part.get("text"):
+                                text = part["text"]
+                                break
+                    text = re.sub(r"\s+", " ", text).strip()
+                    if text:
+                        return text[:80]
+    except OSError:
+        pass
+    return ""
+
+
+def _discover_cli_sessions(cli_name: str, work_dir: Path, limit: int = 25) -> list[dict]:
+    """Discover existing local CLI sessions (.claude/projects, .codex/sessions, .gemini/tmp) matching work_dir."""
+    import datetime as _dt
+    home = Path.home()
+    sessions: list[dict] = []
+    norm_cwd = str(work_dir.resolve()).lower().rstrip("\\/")
+
+    if cli_name == "claude":
+        proj_root = home / ".claude" / "projects"
+        if proj_root.is_dir():
+            encoded = _encode_claude_project_dir(work_dir).lower()
+            matched_dirs = []
+            for d in proj_root.iterdir():
+                if not d.is_dir():
+                    continue
+                dn = d.name.lower()
+                if dn == encoded or dn.startswith(encoded + "-") or encoded.startswith(dn + "-"):
+                    matched_dirs.append((0 if dn == encoded else 1, d))
+            matched_dirs.sort(key=lambda x: x[0])
+            cand_files = []
+            for prio, d in matched_dirs[:4]:
+                for fp in d.glob("*.jsonl"):
+                    try:
+                        st = fp.stat()
+                        cand_files.append((prio, -st.st_mtime, st.st_mtime, fp, d.name))
+                    except OSError:
+                        pass
+            cand_files.sort()
+            for _prio, _neg, mtime, fp, folder_name in cand_files[:limit]:
+                title = _extract_claude_first_prompt(fp) or f"Session {fp.stem[:8]}"
+                ts = _dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+                sessions.append({
+                    "id": fp.stem,
+                    "title": title,
+                    "updatedAt": ts,
+                    "folder": folder_name,
+                    "cli": "claude",
+                })
+
+    elif cli_name == "codex":
+        sess_root = home / ".codex" / "sessions"
+        if sess_root.is_dir():
+            cand = []
+            for fp in sess_root.rglob("*.jsonl"):
+                try:
+                    cand.append((fp.stat().st_mtime, fp))
+                except OSError:
+                    pass
+            cand.sort(reverse=True)
+            for mtime, fp in cand[:120]:
+                try:
+                    with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                        first = fh.readline()
+                        obj = json.loads(first) if first else {}
+                        payload = obj.get("payload") or {}
+                        scwd = str(payload.get("cwd") or "").lower().rstrip("\\/")
+                        sid = str(payload.get("id") or fp.stem)
+                        if not scwd or (scwd != norm_cwd and not scwd.startswith(norm_cwd + "\\") and not norm_cwd.startswith(scwd + "\\")):
+                            continue
+                        title = ""
+                        for _ in range(40):
+                            ln = fh.readline()
+                            if not ln:
+                                break
+                            try:
+                                o2 = json.loads(ln)
+                                p2 = o2.get("payload") or {}
+                                if o2.get("type") == "response_item" and p2.get("role") == "user":
+                                    for c in (p2.get("content") or []):
+                                        if isinstance(c, dict) and c.get("text"):
+                                            title = re.sub(r"\s+", " ", c["text"]).strip()[:80]
+                                            break
+                                if title:
+                                    break
+                            except Exception:
+                                continue
+                        ts = _dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+                        sessions.append({
+                            "id": sid,
+                            "title": title or f"Codex {sid[:8]}",
+                            "updatedAt": ts,
+                            "folder": str(payload.get("cwd") or ""),
+                            "cli": "codex",
+                        })
+                        if len(sessions) >= limit:
+                            break
+                except Exception:
+                    continue
+
+    return sessions
+
+
+def _read_cli_session_preview(cli_name: str, session_id: str, work_dir: Path, max_msgs: int = 8) -> list[dict]:
+    """Return the last few user/assistant messages from a discovered Claude or Codex session JSONL."""
+    home = Path.home()
+    msgs: list[dict] = []
+    if cli_name == "claude":
+        proj_root = home / ".claude" / "projects"
+        target = None
+        if proj_root.is_dir():
+            for fp in proj_root.glob(f"*/{session_id}.jsonl"):
+                target = fp
+                break
+        if target and target.is_file():
+            try:
+                for line in target.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    t = obj.get("type")
+                    if t in ("user", "assistant"):
+                        content = (obj.get("message") or {}).get("content")
+                        text = ""
+                        if isinstance(content, str):
+                            text = content
+                        elif isinstance(content, list):
+                            parts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text" and p.get("text")]
+                            text = "\n".join(parts)
+                        text = text.strip()
+                        if text:
+                            msgs.append({"role": t, "text": text[:1600]})
+            except OSError:
+                pass
+    return msgs[-max_msgs:]
+
+
 def _native_pick(mode: str) -> list[str]:
     """Launch native Windows Explorer folder/file picker dialog in the foreground."""
     if os.name == "nt":
@@ -578,7 +740,10 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
             elif cli_name == "gemini":
                 cmd = [cli_bin, "-p", full_prompt]
             elif cli_name == "codex":
-                cmd = [cli_bin, "exec", full_prompt]
+                if session_id:
+                    cmd = [cli_bin, "exec", "resume", session_id, full_prompt]
+                else:
+                    cmd = [cli_bin, "exec", full_prompt]
             else:
                 cmd = [cli_bin, "-p", full_prompt]
 
@@ -642,6 +807,27 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
         if parsed.path == "/api/agent/status":
             available = [c for c in ("claude", "gemini", "codex") if shutil.which(c)]
             return self._send_json({"ok": True, "available": available, "default": available[0] if available else "claude"})
+
+        if parsed.path == "/api/agent/sessions":
+            qs = urllib.parse.parse_qs(parsed.query)
+            cli_name = (qs.get("cli", ["claude"])[0] or "claude").strip().lower()
+            req_cwd = (qs.get("cwd", [""])[0] or "").strip()
+            work_dir = Path(req_cwd) if req_cwd and Path(req_cwd).exists() else ROOT
+            if work_dir.is_file():
+                work_dir = work_dir.parent
+            sessions = _discover_cli_sessions(cli_name, work_dir)
+            return self._send_json({"ok": True, "cli": cli_name, "cwd": str(work_dir), "sessions": sessions})
+
+        if parsed.path == "/api/agent/session-preview":
+            qs = urllib.parse.parse_qs(parsed.query)
+            cli_name = (qs.get("cli", ["claude"])[0] or "claude").strip().lower()
+            sid = (qs.get("id", [""])[0] or "").strip()
+            req_cwd = (qs.get("cwd", [""])[0] or "").strip()
+            work_dir = Path(req_cwd) if req_cwd and Path(req_cwd).exists() else ROOT
+            if work_dir.is_file():
+                work_dir = work_dir.parent
+            msgs = _read_cli_session_preview(cli_name, sid, work_dir) if sid else []
+            return self._send_json({"ok": True, "sessionId": sid, "messages": msgs})
 
         if parsed.path == "/api/browse":
             qs = urllib.parse.parse_qs(parsed.query)

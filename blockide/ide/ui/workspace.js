@@ -403,8 +403,74 @@ async function initWorkspaceControls(uiState) {
   const agentQueueEl = document.getElementById("agentQueue");
   const agentInput = document.getElementById("agentInput");
   const agentCliSelect = document.getElementById("agentCliSelect");
+  const agentSessionSelect = document.getElementById("agentSessionSelect");
+  const agentSessionBadge = document.getElementById("agentSessionBadge");
+  const btnAgentRefreshSess = document.getElementById("btnAgentRefreshSess");
   const btnAgentQueue = document.getElementById("btnAgentQueue");
   const btnAgentSend = document.getElementById("btnAgentSend");
+  if (!uiState.canvasNotes) uiState.canvasNotes = {};
+
+  const getActiveWorkDir = () => {
+    const tab = (uiState.currentWorkspaceTabs || [])[uiState.activeTabIdx];
+    if (tab && tab.path) return tab.path;
+    if (uiState.currentLocalPaths && uiState.currentLocalPaths[0]) return uiState.currentLocalPaths[0];
+    return "";
+  };
+  const updateSessionBadge = () => {
+    if (!agentSessionBadge) return;
+    if (agentSessionId) {
+      agentSessionBadge.textContent = agentSessionId.slice(0, 8);
+      agentSessionBadge.classList.add("active");
+      agentSessionBadge.title = `Active CLI session: ${agentSessionId}`;
+    } else {
+      agentSessionBadge.textContent = "NEW";
+      agentSessionBadge.classList.remove("active");
+      agentSessionBadge.title = "Will start a new CLI session on next send";
+    }
+  };
+  const refreshAgentSessions = async () => {
+    if (!agentSessionSelect) return;
+    const cli = agentCliSelect ? agentCliSelect.value : "claude";
+    const cwd = getActiveWorkDir();
+    try {
+      const res = await fetch(`/api/agent/sessions?cli=${encodeURIComponent(cli)}&cwd=${encodeURIComponent(cwd)}`);
+      const data = await res.json();
+      const sessions = (data && data.ok && data.sessions) || [];
+      agentSessionSelect.innerHTML = `<option value="">+ New ${escHtml(cli)} session</option>` + sessions.map((s) =>
+        `<option value="${escHtml(s.id)}">${escHtml(s.updatedAt)} · ${escHtml(s.title)}</option>`
+      ).join("");
+      if (agentSessionId && sessions.some((s) => s.id === agentSessionId)) {
+        agentSessionSelect.value = agentSessionId;
+      } else if (agentSessionId) {
+        const opt = document.createElement("option");
+        opt.value = agentSessionId;
+        opt.textContent = `Current · ${agentSessionId.slice(0, 8)}`;
+        agentSessionSelect.insertBefore(opt, agentSessionSelect.children[1] || null);
+        agentSessionSelect.value = agentSessionId;
+      }
+      updateSessionBadge();
+    } catch {}
+  };
+  const pinNoteToCanvas = (targetNodeId, title, markdown) => {
+    if (!uiState.currentGraph) return;
+    const gid = uiState.currentGraph.id;
+    if (!uiState.canvasNotes[gid]) uiState.canvasNotes[gid] = [];
+    const existing = uiState.canvasNotes[gid].find((n) => targetNodeId && n.targetNodeId === targetNodeId && n.title === title);
+    if (existing) {
+      existing.markdown = markdown;
+      existing.collapsed = false;
+    } else {
+      uiState.canvasNotes[gid].push({
+        id: `note_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        targetNodeId: targetNodeId || "",
+        title: title || "Agent Note",
+        markdown,
+        collapsed: false,
+      });
+    }
+    const boxes = computeNodeBoxes(uiState);
+    if (boxes) drawSignalWires(uiState, boxes);
+  };
 
   const getActiveTabName = () => {
     const tab = (uiState.currentWorkspaceTabs || [])[uiState.activeTabIdx];
@@ -418,6 +484,7 @@ async function initWorkspaceControls(uiState) {
       prompt: promptText,
       tabName: getActiveTabName(),
       scopeId: c.scopeId || (uiState.currentGraph ? uiState.currentGraph.id : ""),
+      nodeId: c.nodeId || "",
       blockTitle: c.blockTitle || "",
       blockFn: c.blockFn || "",
       filePath: c.filePath || "",
@@ -461,11 +528,33 @@ async function initWorkspaceControls(uiState) {
     agentBatch.push(buildCurrentContextItem(txt));
     renderAgentQueue();
   };
-  const appendAgentMsg = (text, cls) => {
+  const setAssistantMsgContent = (div, text, isErr = false, pinMeta = null) => {
+    div.classList.toggle("err", !!isErr);
+    div.innerHTML = `<div class="agent-md">${typeof renderAgentMarkdown === "function" ? renderAgentMarkdown(text) : escHtml(text)}</div>`;
+    if (!isErr && text && pinMeta) {
+      const bar = document.createElement("div");
+      bar.className = "agent-msg-actions";
+      const btn = document.createElement("button");
+      btn.className = "agent-pin-btn";
+      btn.textContent = "Pin to Canvas";
+      btn.addEventListener("click", () => {
+        pinNoteToCanvas(pinMeta.nodeId, pinMeta.title, text);
+        btn.textContent = "Pinned on Canvas";
+      });
+      bar.appendChild(btn);
+      div.appendChild(bar);
+    }
+    if (agentLog) agentLog.scrollTop = agentLog.scrollHeight;
+  };
+  const appendAgentMsg = (text, cls, pinMeta = null) => {
     if (!agentLog) return;
     const div = document.createElement("div");
     div.className = `agent-msg ${cls}`;
-    div.textContent = text;
+    if (cls === "assistant" && typeof renderAgentMarkdown === "function") {
+      setAssistantMsgContent(div, text, false, pinMeta);
+    } else {
+      div.textContent = text;
+    }
     agentLog.appendChild(div);
     agentLog.scrollTop = agentLog.scrollHeight;
     return div;
@@ -489,7 +578,7 @@ async function initWorkspaceControls(uiState) {
     const pendingEl = appendAgentMsg(`Running agent on ${payloadBatch.length} item(s)...`, "assistant");
     btnAgentSend.disabled = true;
     try {
-      const cwd = (uiState.currentLocalPaths && uiState.currentLocalPaths[0]) || "";
+      const cwd = getActiveWorkDir();
       const resp = await fetch("/api/agent/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -501,20 +590,26 @@ async function initWorkspaceControls(uiState) {
         }),
       });
       const data = await resp.json();
-      if (data.sessionId) agentSessionId = data.sessionId;
-      if (pendingEl) {
-        pendingEl.textContent = data.ok ? (data.reply || "(done)") : (data.error || data.reply || "Agent failed");
-        if (!data.ok) pendingEl.classList.add("err");
+      if (data.sessionId) {
+        agentSessionId = data.sessionId;
+        updateSessionBadge();
+        refreshAgentSessions();
       }
-      if (data.ok && data.shouldReload) {
+      const primaryItem = payloadBatch[0] || {};
+      const pinMeta = {
+        nodeId: primaryItem.nodeId || "",
+        title: primaryItem.blockTitle || primaryItem.group || primaryItem.scopeId || "Explanation",
+      };
+      const replyStr = data.ok ? (data.reply || "(done)") : (data.error || data.reply || "Agent failed");
+      if (pendingEl) {
+        setAssistantMsgContent(pendingEl, replyStr, !data.ok, data.ok ? pinMeta : null);
+      }
+      const isExplainOnly = payloadBatch.every((it) => /\b(explain|what does|how does|summarize|describe|why)\b/i.test(it.prompt || ""));
+      if (data.ok && isExplainOnly) {
+        pinNoteToCanvas(pinMeta.nodeId, pinMeta.title, replyStr);
+      } else if (data.ok && data.shouldReload) {
         const curScope = uiState.currentGraph ? uiState.currentGraph.id : "";
-        if (uiState.currentLocalPaths && uiState.currentLocalPaths.length) {
-          await openLocalDiskPath(uiState, uiState.currentLocalPaths[0]);
-        } else if (uiState.currentProjectId && uiState.projects[uiState.currentProjectId]) {
-          const fresh = await (await fetch("/api/projects")).json();
-          uiState.projects = fresh;
-          selectBuiltInProject(uiState, uiState.currentProjectId);
-        }
+        await refreshActiveGraphFromDisk(uiState, "Reloaded diagram after agent edit.");
         if (curScope && uiState.currentAnalysis && uiState.currentAnalysis.graphs[curScope]) {
           uiState.navStack = [uiState.currentAnalysis.entry];
           if (curScope !== uiState.currentAnalysis.entry) uiState.navStack.push(curScope);
@@ -523,7 +618,7 @@ async function initWorkspaceControls(uiState) {
         }
       }
     } catch (err) {
-      if (pendingEl) { pendingEl.textContent = "Error: " + err.message; pendingEl.classList.add("err"); }
+      if (pendingEl) setAssistantMsgContent(pendingEl, "Error: " + err.message, true);
     } finally {
       btnAgentSend.disabled = false;
     }
@@ -536,8 +631,46 @@ async function initWorkspaceControls(uiState) {
       if (agentPane.classList.contains("visible")) {
         try {
           const st = await (await fetch("/api/agent/status")).json();
-          if (st.ok && st.default && agentCliSelect) agentCliSelect.value = st.default;
+          if (st.ok && st.default && agentCliSelect && !agentSessionId) agentCliSelect.value = st.default;
         } catch {}
+        await refreshAgentSessions();
+      }
+    });
+  }
+  if (agentCliSelect) {
+    agentCliSelect.addEventListener("change", () => {
+      agentSessionId = "";
+      updateSessionBadge();
+      refreshAgentSessions();
+    });
+  }
+  if (btnAgentRefreshSess) {
+    btnAgentRefreshSess.addEventListener("click", () => refreshAgentSessions());
+  }
+  if (agentSessionSelect) {
+    agentSessionSelect.addEventListener("change", async () => {
+      agentSessionId = agentSessionSelect.value || "";
+      updateSessionBadge();
+      if (!agentLog) return;
+      if (!agentSessionId) {
+        agentLog.innerHTML = `<div class="agent-msg assistant">Ready to start a new session on next send.</div>`;
+        return;
+      }
+      agentLog.innerHTML = `<div class="agent-msg assistant">Resumed session <code>${escHtml(agentSessionId.slice(0, 8))}</code>. Loading recent messages...</div>`;
+      try {
+        const cli = agentCliSelect ? agentCliSelect.value : "claude";
+        const cwd = getActiveWorkDir();
+        const res = await fetch(`/api/agent/session-preview?cli=${encodeURIComponent(cli)}&id=${encodeURIComponent(agentSessionId)}&cwd=${encodeURIComponent(cwd)}`);
+        const data = await res.json();
+        agentLog.innerHTML = "";
+        const msgs = (data && data.ok && data.messages) || [];
+        if (!msgs.length) {
+          appendAgentMsg(`Resumed session \`${agentSessionId.slice(0, 8)}\` (no message preview available).`, "assistant");
+        } else {
+          msgs.forEach((m) => appendAgentMsg(m.text, m.role === "user" ? "user" : "assistant"));
+        }
+      } catch {
+        agentLog.innerHTML = `<div class="agent-msg assistant">Resumed session <code>${escHtml(agentSessionId.slice(0, 8))}</code>.</div>`;
       }
     });
   }
@@ -549,6 +682,8 @@ async function initWorkspaceControls(uiState) {
       agentSessionId = "";
       agentBatch.length = 0;
       renderAgentQueue();
+      if (agentSessionSelect) agentSessionSelect.value = "";
+      updateSessionBadge();
       if (agentLog) agentLog.innerHTML = `<div class="agent-msg assistant">Started a fresh agent session.</div>`;
     });
   }

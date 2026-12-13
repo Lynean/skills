@@ -1135,6 +1135,13 @@ function drawSignalWires(uiState, boxes) {
     }
   }
 
+  // @cell Rendering Pinned Agent Explanation Note Cards on Canvas
+  const noteBounds = renderCanvasNotes(uiState, boxes, svg);
+  if (noteBounds) {
+    maxX = Math.max(maxX, noteBounds.maxX);
+    maxY = Math.max(maxY, noteBounds.maxY);
+  }
+
   stage.style.width = `${maxX}px`;
   stage.style.height = `${maxY}px`;
   svg.setAttribute("width", maxX);
@@ -1147,6 +1154,174 @@ function drawSignalWires(uiState, boxes) {
   }
   renderMinimap(uiState);
   return wireCount;
+}
+
+// @desc Converts Markdown text into safe formatted HTML (headings, fenced code blocks, inline code, bold, italic, lists, paragraphs).
+// @in mdText: string - Raw Markdown text
+// @out html: string - Safe rendered HTML string
+// @group Renderer | Notes
+function renderAgentMarkdown(mdText) {
+  const src = String(mdText || "").replace(/\r\n/g, "\n");
+  const codeBlocks = [];
+  const placeholderSrc = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_m, _lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(`<pre><code>${escHtml(code.replace(/\n$/, ""))}</code></pre>`);
+    return `\u0000CODEBLOCK_${idx}\u0000`;
+  });
+
+  const inlineFmt = (line) => {
+    let s = escHtml(line);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    return s;
+  };
+
+  const lines = placeholderSrc.split("\n");
+  const out = [];
+  let inUl = false, inOl = false;
+  const closeLists = () => {
+    if (inUl) { out.push("</ul>"); inUl = false; }
+    if (inOl) { out.push("</ol>"); inOl = false; }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const cbMatch = line.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
+    if (cbMatch) {
+      closeLists();
+      out.push(codeBlocks[Number(cbMatch[1])]);
+      continue;
+    }
+    if (!line) {
+      closeLists();
+      continue;
+    }
+    if (/^---+$/.test(line)) {
+      closeLists();
+      out.push("<hr />");
+      continue;
+    }
+    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      closeLists();
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${inlineFmt(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+    const ulMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      if (inOl) { out.push("</ol>"); inOl = false; }
+      if (!inUl) { out.push("<ul>"); inUl = true; }
+      out.push(`<li>${inlineFmt(ulMatch[1])}</li>`);
+      continue;
+    }
+    const olMatch = line.match(/^\d+[.)]\s+(.+)$/);
+    if (olMatch) {
+      if (inUl) { out.push("</ul>"); inUl = false; }
+      if (!inOl) { out.push("<ol>"); inOl = true; }
+      out.push(`<li>${inlineFmt(olMatch[1])}</li>`);
+      continue;
+    }
+    closeLists();
+    out.push(`<p>${inlineFmt(line)}</p>`);
+  }
+  closeLists();
+  return out.join("");
+}
+
+// @desc Renders draggable, collapsible Agent Explanation Note cards on the canvas with dashed connector lines to their target blocks.
+// @in uiState: Object - Shared IDE state
+// @in boxes: Object - Map of nodeId -> bounding box
+// @in svg: SVGElement - Wire SVG layer
+// @out bounds: Object - { maxX, maxY } expanded to include note cards
+// @group Renderer | Notes
+function renderCanvasNotes(uiState, boxes, svg) {
+  const nodeLayer = document.getElementById("nodeLayer");
+  if (!nodeLayer || !uiState.currentGraph) return null;
+  nodeLayer.querySelectorAll(".canvas-note-card").forEach((el) => el.remove());
+  const graphId = uiState.currentGraph.id;
+  const notes = (uiState.canvasNotes && uiState.canvasNotes[graphId]) || [];
+  if (!notes.length) return null;
+
+  let maxX = 0, maxY = 0;
+  notes.forEach((note, idx) => {
+    const tgtBox = note.targetNodeId ? boxes[note.targetNodeId] : null;
+    if (typeof note.x !== "number" || typeof note.y !== "number") {
+      if (tgtBox) {
+        note.x = tgtBox.x + tgtBox.w + 36;
+        note.y = Math.max(16, tgtBox.y - 10 + idx * 24);
+      } else {
+        note.x = 60 + idx * 30;
+        note.y = 40 + idx * 30;
+      }
+    }
+
+    const card = document.createElement("div");
+    card.className = `canvas-note-card ${note.collapsed ? "collapsed" : ""}`;
+    card.style.left = `${note.x}px`;
+    card.style.top = `${note.y}px`;
+    card.innerHTML = `
+      <div class="canvas-note-head">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">NOTE · ${escHtml(note.title || "Explanation")}</span>
+        <div style="display:flex;gap:4px;flex-shrink:0;">
+          <button class="agent-pin-btn" data-act="toggle" title="Collapse/expand note">${note.collapsed ? "Expand" : "Hide"}</button>
+          <button class="agent-pin-btn" data-act="remove" title="Remove note from canvas">x</button>
+        </div>
+      </div>
+      <div class="canvas-note-body agent-md">${renderAgentMarkdown(note.markdown)}</div>`;
+
+    const head = card.querySelector(".canvas-note-head");
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    head.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("button")) return;
+      e.stopPropagation();
+      dragging = true;
+      sx = e.clientX; sy = e.clientY;
+      ox = note.x; oy = note.y;
+      head.setPointerCapture(e.pointerId);
+    });
+    head.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const z = uiState.zoom || 1;
+      note.x = Math.max(8, ox + (e.clientX - sx) / z);
+      note.y = Math.max(8, oy + (e.clientY - sy) / z);
+      card.style.left = `${note.x}px`;
+      card.style.top = `${note.y}px`;
+    });
+    head.addEventListener("pointerup", () => {
+      if (!dragging) return;
+      dragging = false;
+      drawSignalWires(uiState, boxes);
+    });
+    card.querySelector('[data-act="toggle"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      note.collapsed = !note.collapsed;
+      drawSignalWires(uiState, boxes);
+    });
+    card.querySelector('[data-act="remove"]').addEventListener("click", (e) => {
+      e.stopPropagation();
+      uiState.canvasNotes[graphId] = notes.filter((n) => n.id !== note.id);
+      drawSignalWires(uiState, boxes);
+    });
+
+    nodeLayer.appendChild(card);
+    const cw = card.offsetWidth || 320;
+    const ch = card.offsetHeight || 120;
+    maxX = Math.max(maxX, note.x + cw + 60);
+    maxY = Math.max(maxY, note.y + ch + 60);
+
+    if (tgtBox && svg) {
+      const fromX = note.x >= tgtBox.x + tgtBox.w ? tgtBox.x + tgtBox.w : tgtBox.x;
+      const fromY = tgtBox.y + Math.min(tgtBox.h / 2, 34);
+      const toX = note.x >= tgtBox.x + tgtBox.w ? note.x : note.x + cw;
+      const toY = note.y + 18;
+      const mx = (fromX + toX) / 2;
+      const d = `M ${fromX} ${fromY} L ${mx} ${fromY} L ${mx} ${toY} L ${toX} ${toY}`;
+      svg.appendChild(makeSvgEl("path", { d, class: "svg-wire note-link" }));
+    }
+  });
+  return { maxX, maxY };
 }
 
 // @desc Projects a raw graph by folding any unexpanded @group (>=2 blocks) into a single dense superblock with aggregated external inputs, outputs, and Global State edges.

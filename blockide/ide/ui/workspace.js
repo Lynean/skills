@@ -248,6 +248,50 @@ async function refreshActiveGraphFromDisk(uiState, statusMsg) {
   banner.textContent = statusMsg;
 }
 
+const RECENT_PROJECTS_KEY = "blockide_recent_projects_v1";
+
+function loadRecentProjects() {
+  try {
+    const raw = localStorage.getItem(RECENT_PROJECTS_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x) => x && x.path).slice(0, 5) : [];
+  } catch {
+    return [];
+  }
+}
+
+function renderRecentProjectOptions(activePath = "") {
+  const sel = document.getElementById("projectSelect");
+  if (!sel) return;
+  const old = sel.querySelector("#recentProjectsGroup");
+  if (old) old.remove();
+  const recents = loadRecentProjects();
+  if (!recents.length) return;
+  const grp = document.createElement("optgroup");
+  grp.id = "recentProjectsGroup";
+  grp.label = "Recent Projects";
+  recents.forEach((r) => {
+    const opt = document.createElement("option");
+    opt.value = `__recent__::${r.path}`;
+    opt.textContent = `${r.label} (Local)`;
+    opt.title = r.path;
+    grp.appendChild(opt);
+  });
+  const browseOpt = sel.querySelector('option[value="__browse_local__"]');
+  if (browseOpt) sel.insertBefore(grp, browseOpt);
+  else sel.appendChild(grp);
+  if (activePath) sel.value = `__recent__::${activePath}`;
+}
+
+function saveRecentProject(pathStr, label) {
+  if (!pathStr) return;
+  const norm = pathStr.trim().toLowerCase().replace(/[\\/]+$/, "");
+  const prev = loadRecentProjects().filter((x) => x.path.trim().toLowerCase().replace(/[\\/]+$/, "") !== norm);
+  const next = [{ path: pathStr.trim(), label: label || pathStr.trim().split(/[\\/]/).pop() || "Local Folder" }, ...prev].slice(0, 5);
+  try { localStorage.setItem(RECENT_PROJECTS_KEY, JSON.stringify(next)); } catch {}
+  renderRecentProjectOptions(pathStr.trim());
+}
+
 // @desc Opens a local folder or file path directly from disk via /api/open-path and renders its workspace tabs & graph.
 // @in uiState: Object - Shared IDE state
 // @in pathStr: string - Local filesystem folder or file path
@@ -269,14 +313,9 @@ async function openLocalDiskPath(uiState, pathStr) {
   uiState.currentWorkspaceTabs = data.tabs || [{ id: data.label, name: data.label, lang: data.lang, fileCount: data.fileCount, entry: data.analysis.entry, analysis: data.analysis }];
   uiState.activeTabIdx = 0;
   const selEl = document.getElementById("projectSelect");
-  let localOpt = selEl.querySelector('option[value="__active_local__"]');
-  if (!localOpt) {
-    localOpt = document.createElement("option");
-    localOpt.value = "__active_local__";
-    selEl.insertBefore(localOpt, selEl.querySelector('option[value="__browse_local__"]'));
-  }
-  localOpt.textContent = `${data.label || "Local Folder"} (Local)`;
-  selEl.value = "__active_local__";
+  const oldActive = selEl.querySelector('option[value="__active_local__"]');
+  if (oldActive) oldActive.remove();
+  saveRecentProject((data.paths && data.paths[0]) || pathStr.trim(), data.label || "Local Folder");
   document.getElementById("playPane").classList.remove("visible");
   document.getElementById("btnTogglePlay").style.display = "none";
   document.getElementById("btnReloadDisk").style.display = "inline-block";
@@ -1075,10 +1114,15 @@ async function initWorkspaceControls(uiState) {
   document.getElementById("projectSelect").addEventListener("change", (e) => {
     const val = e.target.value;
     if (val === "__browse_local__") {
+      const curLocal = uiState.currentLocalPaths && uiState.currentLocalPaths[0] ? `__recent__::${uiState.currentLocalPaths[0]}` : "";
       e.target.value = uiState.currentProjectId && uiState.projects[uiState.currentProjectId]
         ? uiState.currentProjectId
-        : (e.target.querySelector('option[value="__active_local__"]') ? "__active_local__" : (Object.keys(uiState.projects)[0] || ""));
+        : (curLocal || (e.target.querySelector('option[value="__active_local__"]') ? "__active_local__" : ""));
       openLocalBrowser("Browse Local Project");
+      return;
+    }
+    if (val.startsWith("__recent__::")) {
+      openLocalDiskPath(uiState, val.slice("__recent__::".length));
       return;
     }
     if (val && val !== "__active_local__") selectBuiltInProject(uiState, val);
@@ -1242,6 +1286,7 @@ async function initWorkspaceControls(uiState) {
   browseOpt.value = "__browse_local__";
   browseOpt.textContent = "Browse locally...";
   sel.appendChild(browseOpt);
+  renderRecentProjectOptions();
 
   const initOpen = new URLSearchParams(window.location.search).get("open");
   if (initOpen) await openLocalDiskPath(uiState, initOpen);

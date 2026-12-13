@@ -70,8 +70,8 @@ PROJECTS = {
 IGNORE_DIRS = {"node_modules", ".git", "__pycache__", "venv", ".venv", "dist", "build", ".idea", ".vscode"}
 BUILTIN_EXT_MAP = {
     ".py": "python",
-    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".ts": "javascript",
-    ".c": "c", ".h": "c", ".cpp": "c", ".hpp": "c", ".ino": "c",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript", ".ts": "javascript", ".tsx": "javascript",
+    ".c": "c", ".h": "c", ".cpp": "c", ".cc": "c", ".cxx": "c", ".hpp": "c", ".ino": "c",
 }
 
 

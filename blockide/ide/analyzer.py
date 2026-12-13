@@ -300,6 +300,22 @@ def _py_infer_returns(fnode: ast.FunctionDef) -> list[str]:
     return ["return"]
 
 
+def _py_anchor_line(node: ast.AST) -> int:
+    decs = getattr(node, "decorator_list", None) or []
+    return decs[0].lineno if decs else getattr(node, "lineno", 1)
+
+
+def _py_first_docline(node: ast.AST) -> str:
+    try:
+        doc = ast.get_docstring(node) or ""
+    except Exception:
+        doc = ""
+    if not doc:
+        return ""
+    first = doc.strip().splitlines()[0].strip()
+    return first[:180] + ("..." if len(first) > 180 else "")
+
+
 def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
     funcs: dict[str, dict[str, Any]] = {}
     ast_nodes: dict[str, ast.FunctionDef] = {}
@@ -311,13 +327,27 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
     class_methods: dict[str, str] = {}
     var_class_types: dict[str, str] = {}  # var_name -> ClassName (inferred from ClassName() or type hint)
 
-    brace_file_lines: dict[str, list[str]] = {}
+    def _unique_fn_id(base_id: str, fpath: str, fname_short: str) -> str:
+        if base_id not in funcs or (funcs[base_id].get("filePath") or funcs[base_id].get("file")) == (fpath or fname_short):
+            return base_id
+        p = Path(fpath or fname_short)
+        stem = p.stem if p.stem != "__init__" else (p.parent.name or "init")
+        cand = f"{stem}_{base_id}"
+        n = 2
+        while cand in funcs:
+            cand = f"{stem}_{base_id}_{n}"
+            n += 1
+        return cand
+
     for f in files:
         src = f["content"]
         lines = src.splitlines()
-        brace_file_lines[f["name"]] = lines
-        py_file_lines[f["name"]] = lines
-        tree = ast.parse(src, filename=f["name"])
+        fkey = f.get("path") or f["name"]
+        py_file_lines[fkey] = lines
+        try:
+            tree = ast.parse(src, filename=f["name"])
+        except SyntaxError:
+            continue
         for node in tree.body:
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -336,9 +366,10 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             ):
                 end_ln = getattr(node, "end_lineno", node.lineno)
                 code_str = "\n".join(lines[node.lineno - 1 : end_ln])
-                funcs["__main__"] = {
-                    "id": "__main__",
-                    "title": "Main (__main__)",
+                main_id = _unique_fn_id("__main__", f.get("path", ""), f["name"])
+                funcs[main_id] = {
+                    "id": main_id,
+                    "title": "Main (__main__)" if main_id == "__main__" else f"Main ({f['name']})",
                     "file": f["name"],
                     "filePath": f.get("path", ""),
                     "startLine": node.lineno,
@@ -362,8 +393,8 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     "metaStartLine": node.lineno,
                     "isSynthetic": True,
                 }
-                ast_nodes["__main__"] = node
-                py_bodies["__main__"] = code_str
+                ast_nodes[main_id] = node
+                py_bodies[main_id] = code_str
             elif isinstance(node, ast.Assign):
                 for t in node.targets:
                     if isinstance(t, ast.Name) and t.id.isupper() and len(t.id) > 2:
@@ -379,7 +410,9 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     py_globals[node.target.id] = val_src
             elif isinstance(node, ast.ClassDef):
                 cls_name = node.name
-                cls_meta = _extract_leading_meta(lines, node.lineno, "python")
+                cls_meta = _extract_leading_meta(lines, _py_anchor_line(node), "python")
+                if not cls_meta["desc"]:
+                    cls_meta["desc"] = _py_first_docline(node)
                 class_attrs[cls_name] = {}
                 for item in node.body:
                     if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
@@ -387,7 +420,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             ast.unparse(item.annotation) if hasattr(ast, "unparse") else ""
                         )
                         class_attrs[cls_name][item.target.id] = val_s
-                    elif isinstance(item, ast.FunctionDef):
+                    elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         if item.name == "__init__":
                             for st in ast.walk(item):
                                 if isinstance(st, ast.Assign):
@@ -411,11 +444,13 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                                     )
                                     class_attrs[cls_name][st.target.attr] = val_s
                             # Also register ClassName as a callable constructor block (inheriting class-level @desc/@group/@color)
-                            init_meta = _extract_leading_meta(lines, item.lineno, "python")
+                            init_meta = _extract_leading_meta(lines, _py_anchor_line(item), "python")
                             merged_meta = {**cls_meta}
                             for mk in ("desc", "group", "color"):
                                 if init_meta.get(mk):
                                     merged_meta[mk] = init_meta[mk]
+                            if not merged_meta.get("desc"):
+                                merged_meta["desc"] = _py_first_docline(item)
                             if init_meta.get("ioDocs"):
                                 merged_meta["ioDocs"] = {**cls_meta.get("ioDocs", {}), **init_meta["ioDocs"]}
                             if not merged_meta["outs"]:
@@ -424,8 +459,9 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             code_str = "\n".join(lines[item.lineno - 1 : end_ln])
                             m_start = min(cls_meta["metaStartLine"], init_meta["metaStartLine"]) if cls_meta.get("desc") else init_meta["metaStartLine"]
                             full_str = "\n".join(lines[m_start - 1 : end_ln])
-                            funcs[cls_name] = {
-                                "id": cls_name,
+                            cid_cls = _unique_fn_id(cls_name, f.get("path", ""), f["name"])
+                            funcs[cid_cls] = {
+                                "id": cid_cls,
                                 "title": cls_name,
                                 "file": f["name"],
                                 "filePath": f.get("path", ""),
@@ -438,12 +474,16 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                                 "isSynthetic": not bool(merged_meta.get("desc")),
                                 **merged_meta,
                             }
-                            ast_nodes[cls_name] = item
-                            py_bodies[cls_name] = code_str
-                            class_methods[cls_name] = cls_name
+                            ast_nodes[cid_cls] = item
+                            py_bodies[cid_cls] = code_str
+                            class_methods[cid_cls] = cls_name
                         else:
-                            qname = f"{cls_name}.{item.name}"
-                            meta = _extract_leading_meta(lines, item.lineno, "python")
+                            qname = _unique_fn_id(f"{cls_name}.{item.name}", f.get("path", ""), f["name"])
+                            meta = _extract_leading_meta(lines, _py_anchor_line(item), "python")
+                            if not meta["desc"]:
+                                meta["desc"] = _py_first_docline(item)
+                            if isinstance(item, ast.AsyncFunctionDef) and not meta["triggers"]:
+                                meta["triggers"].append("async await")
                             if not meta["group"] and cls_meta.get("group"):
                                 meta["group"] = cls_meta["group"]
                             if not meta["color"] and cls_meta.get("color"):
@@ -470,7 +510,9 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             py_bodies[qname] = code_str
                             class_methods[qname] = cls_name
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                meta = _extract_leading_meta(lines, node.lineno, "python")
+                meta = _extract_leading_meta(lines, _py_anchor_line(node), "python")
+                if not meta["desc"]:
+                    meta["desc"] = _py_first_docline(node)
                 if isinstance(node, ast.AsyncFunctionDef) and not meta["triggers"]:
                     meta["triggers"].append("async await")
                 if not meta["outs"]:
@@ -495,8 +537,9 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                             var_class_types[sub.target.id] = sub.annotation.id
                         elif isinstance(sub.value, ast.Call) and isinstance(sub.value.func, ast.Name) and sub.value.func.id in class_attrs:
                             var_class_types[sub.target.id] = sub.value.func.id
-                funcs[node.name] = {
-                    "id": node.name,
+                fid = _unique_fn_id(node.name, f.get("path", ""), f["name"])
+                funcs[fid] = {
+                    "id": fid,
                     "title": _pretty_title(node.name),
                     "file": f["name"],
                     "filePath": f.get("path", ""),
@@ -508,10 +551,14 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     "editableSource": full_str,
                     **meta,
                 }
-                ast_nodes[node.name] = node
-                py_bodies[node.name] = code_str
+                ast_nodes[fid] = node
+                py_bodies[fid] = code_str
 
     known = set(funcs.keys())
+    methods_by_attr: dict[str, list[str]] = {}
+    for k in known:
+        if "." in k:
+            methods_by_attr.setdefault(k.rsplit(".", 1)[1], []).append(k)
     graphs: dict[str, dict[str, Any]] = {}
 
     def _register_lib_block(lib_id: str, title: str, pkg: str, attr_name: str, expr_code: str, lineno: int):
@@ -563,10 +610,10 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                         qmethod = f"{cls_t}.{fexpr.attr}"
                         if qmethod in known and qmethod != fname:
                             return qmethod, funcs[qmethod]["params"]
-                    # Fallback: if attr matches a unique class method in `known` (e.g. `item.subtotal()`)
-                    matching_methods = [k for k in known if k.endswith(f".{fexpr.attr}") and k != fname]
-                    if len(matching_methods) == 1:
-                        return matching_methods[0], funcs[matching_methods[0]]["params"]
+                    # Fallback: if attr matches a unique class method in `known` (O(1) lookup via methods_by_attr)
+                    cands = methods_by_attr.get(fexpr.attr)
+                    if cands and len(cands) == 1 and cands[0] != fname:
+                        return cands[0], funcs[cands[0]]["params"]
                 if cur_cls and isinstance(fexpr.value, ast.Name) and fexpr.value.id == "self":
                     attr = fexpr.attr
                     qmethod = f"{cur_cls}.{attr}"
@@ -700,7 +747,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             return True
 
         inline_step_counter = 0
-        fn_src_lines = py_file_lines.get(funcs[fname].get("file", ""), [])
+        fn_src_lines = py_file_lines.get(funcs[fname].get("filePath") or funcs[fname].get("file", ""), [])
 
         def _flush_py_inline(buf: list[ast.stmt], inside_loop: bool, guard: str, guard_root: str, is_err: bool, loop_hdr: str) -> None:
             nonlocal inline_step_counter
@@ -848,7 +895,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                     cond_str = ast.unparse(st.test) if hasattr(ast, "unparse") else "cond"
                     # Check for optional `# @if <natural condition>` comment on the line immediately above
                     py_if_desc = ""
-                    src_lines = py_file_lines.get(funcs[fname].get("file", ""), [])
+                    src_lines = py_file_lines.get(funcs[fname].get("filePath") or funcs[fname].get("file", ""), [])
                     if src_lines and 1 <= st.lineno - 1 <= len(src_lines):
                         prev_ln = src_lines[st.lineno - 2].strip()
                         im = re.match(r"^#\s*@if\b[:\s-]*(.*)$", prev_ln, re.I)
@@ -940,7 +987,7 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
         fn_meta_cur = funcs[fname]
         py_cells = _extract_code_cells(fn_meta_cur.get("code", ""), fn_meta_cur.get("startLine", 1))
         if py_cells:
-            src_lines = py_file_lines.get(fn_meta_cur.get("file", ""), [])
+            src_lines = py_file_lines.get(fn_meta_cur.get("filePath") or fn_meta_cur.get("file", ""), [])
             call_lines = {c.get("lineno", 0) for c in calls}
             avail_vars: set[str] = set(fn_meta_cur.get("params", []))
             for c in calls:
@@ -1024,20 +1071,23 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
                 funcs,
                 lang="python",
                 bodies=py_bodies,
-                all_src="\n".join(f["content"] for f in files),
+                all_src="",
                 py_globals=py_globals,
             )
             if len(g["edges"]) >= 1 or is_top_main or len(g["nodes"]) >= 1:
                 graphs[fname] = g
 
-    # Attach read-only module constants (never mutated by any block) inside each block instead of on the canvas
+    # Attach read-only module constants in O(total_body_chars) instead of O(globals * functions)
     mutated_py_globals: set[str] = set()
-    for gname in py_globals:
-        mut_re = re.compile(rf"\b{re.escape(gname)}(?:\[[^\]]+\])?\s*(?:=|\+=|-=|\.(?:append|extend|update|clear|pop|remove|insert|add|setdefault)\()")
-        for fname, btxt in py_bodies.items():
-            if gname in funcs.get(fname, {}).get("writes", []) or mut_re.search(btxt):
-                mutated_py_globals.add(gname)
-                break
+    if py_globals:
+        py_mut_pat = re.compile(r"\b([A-Z][A-Z0-9_]{2,})(?:\[[^\]]+\])?\s*(?:=(?!=)|\+=|-=|\.(?:append|extend|update|clear|pop|remove|insert|add|setdefault)\()")
+        for fname_k, btxt in py_bodies.items():
+            for w in funcs.get(fname_k, {}).get("writes", []):
+                if w in py_globals:
+                    mutated_py_globals.add(w)
+            for mm in py_mut_pat.finditer(btxt):
+                if mm.group(1) in py_globals:
+                    mutated_py_globals.add(mm.group(1))
     readonly_py_consts = {k: v for k, v in py_globals.items() if k not in mutated_py_globals}
     # If this project exposes 2+ independent HTTP endpoints (Cloudflare onRequest*, Next.js GET/POST, etc.),
     # synthesize a top-level API Router graph so every endpoint is immediately visible and drillable!
@@ -1110,13 +1160,17 @@ def _analyze_python(files: list[dict[str, str]]) -> dict[str, Any]:
             "finalOutputs": ep_outs,
         }
 
+    _upper_tok_re = re.compile(r"\b[A-Z][A-Z0-9_]{2,}\b")
     for fn in funcs.values():
         fn["isSubsystem"] = fn["id"] in graphs
         if not fn.get("isLibrary") and readonly_py_consts:
             btxt = fn.get("code", "")
             used_c = []
-            for cname, cval in readonly_py_consts.items():
-                if re.search(rf"\b{re.escape(cname)}\b", btxt):
+            seen_c: set[str] = set()
+            for cname in _upper_tok_re.findall(btxt):
+                if cname in readonly_py_consts and cname not in seen_c:
+                    seen_c.add(cname)
+                    cval = readonly_py_consts[cname]
                     short_v = cval if len(cval) <= 72 else cval[:69] + "..."
                     used_c.append({"name": cname, "value": short_v})
             if used_c:
@@ -1367,7 +1421,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
     for f in files:
         src = f["content"]
         lines = src.splitlines()
-        brace_file_lines[f["name"]] = lines
+        brace_file_lines[f.get("path") or f["name"]] = lines
         for m in fn_pat.finditer(src):
             is_async = bool(lang == "javascript" and m.group(1)) or ("async " in m.group(0))
             if lang == "javascript" and not lang_pack:
@@ -1566,6 +1620,10 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 bodies[dname] = body_text
 
     known = set(funcs.keys())
+    methods_by_attr: dict[str, list[str]] = {}
+    for k in known:
+        if "." in k:
+            methods_by_attr.setdefault(k.rsplit(".", 1)[1], []).append(k)
     graphs: dict[str, dict[str, Any]] = {}
 
     call_line_pat = re.compile(
@@ -1631,7 +1689,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
             in_vars = [v for v in sorted(available_vars) if v not in out_vars and re.search(rf"\b{re.escape(v)}\b", cell_body)][:4]
             brace_inline_counter += 1
             cid = f"{fname}__step_{brace_inline_counter}"
-            cmt_title = _extract_inline_comment_title(brace_file_lines.get(parent_meta.get("file", ""), []), s_ln, comment_prefix)
+            cmt_title = _extract_inline_comment_title(brace_file_lines.get(parent_meta.get("filePath") or parent_meta.get("file", ""), []), s_ln, comment_prefix)
             title = cmt_title or (f"Set {', '.join(out_vars[:2])}" if out_vars else f"Inline Step {brace_inline_counter}")
             desc = cmt_title or f"Inline statements (L{s_ln}-L{e_ln}) inside {fname}()."
             funcs[cid] = {
@@ -2128,27 +2186,32 @@ def _detect_shared_stores(
                     "accesses": accesses,
                 }
 
-        for gname in py_globals:
-            g_accesses: list[tuple[int, str, bool, bool]] = []
+        if py_globals:
+            _up_re = re.compile(r"\b[A-Z][A-Z0-9_]{2,}\b")
+            g_acc_map: dict[str, list[tuple[int, str, bool, bool]]] = {}
             for idx, c in enumerate(calls):
                 callee = c["callee"]
                 fmeta = funcs.get(callee, {})
                 body = bodies.get(callee, "")
-                if re.search(rf"\b{re.escape(gname)}\b", body) or gname in fmeta.get("writes", []) or gname in fmeta.get("reads", []):
+                w_set = set(fmeta.get("writes", []))
+                r_set = set(fmeta.get("reads", []))
+                cand_globals = (set(_up_re.findall(body)) | w_set | r_set) & py_globals.keys()
+                for gname in cand_globals:
                     writes = (
-                        gname in fmeta.get("writes", [])
-                        or bool(re.search(rf"\b{re.escape(gname)}(?:\[[^\]]+\])?\s*(?:=|\+=|\.(?:append|update|clear)\()", body))
+                        gname in w_set
+                        or bool(re.search(rf"\b{re.escape(gname)}(?:\[[^\]]+\])?\s*(?:=(?!=)|\+=|\.(?:append|update|clear)\()", body))
                     )
-                    reads = (gname in fmeta.get("reads", [])) or (not writes)
-                    g_accesses.append((idx, gname, reads, writes))
-            if any(w for _, _, _, w in g_accesses):
-                stores[gname] = {
-                    "id": f"store_{gname}",
-                    "var": gname,
-                    "title": f"Global: {gname}",
-                    "kind": "store",
-                    "accesses": g_accesses,
-                }
+                    reads = (gname in r_set) or (not writes)
+                    g_acc_map.setdefault(gname, []).append((idx, gname, reads, writes))
+            for gname, g_accesses in g_acc_map.items():
+                if any(w for _, _, _, w in g_accesses):
+                    stores[gname] = {
+                        "id": f"store_{gname}",
+                        "var": gname,
+                        "title": f"Global: {gname}",
+                        "kind": "store",
+                        "accesses": g_accesses,
+                    }
         return stores, set(stores.keys())
 
     # C and JS generic shared mutable object/pointer detection
@@ -3429,7 +3492,7 @@ def _cli_main() -> None:
     target = Path(args.target).resolve()
     ext_map = {
         ".py": "python",
-        ".js": "javascript", ".mjs": "javascript", ".ts": "javascript",
+        ".js": "javascript", ".mjs": "javascript", ".jsx": "javascript", ".ts": "javascript", ".tsx": "javascript",
         ".c": "c", ".h": "c", ".cpp": "c", ".cc": "c", ".cxx": "c", ".hpp": "c",
         ".rs": "rust", ".go": "go",
     }

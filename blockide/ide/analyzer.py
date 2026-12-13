@@ -2118,7 +2118,41 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 available_vars.update(current_cell["outs"])
             current_cell = None
 
-        for line_offset, raw_line in enumerate(body.splitlines()):
+        # Join multi-line parenthesized call statements (e.g. `const hit = intersectMonitorPlane(\n  worldRay,\n  ...);`)
+        # so brace-language call & argument extraction captures full LHS outputs and multi-line args.
+        raw_body_lines = body.splitlines()
+        logical_lines: list[tuple[int, str]] = []
+        li = 0
+        while li < len(raw_body_lines):
+            rl0 = raw_body_lines[li]
+            st0 = rl0.strip()
+            if (
+                st0
+                and not st0.startswith(("//", "/*", "#", "--"))
+                and not re.match(r"^(?:if|for|while|switch|catch|else|try|function|class|struct|enum|return\s*\{)\b", st0)
+                and "(" in st0
+                and st0.count("(") > st0.count(")")
+                and not st0.rstrip().endswith("{")
+            ):
+                p_bal = st0.count("(") - st0.count(")")
+                joined_parts = [rl0]
+                lj = li + 1
+                while lj < len(raw_body_lines) and p_bal > 0 and (lj - li) < 20:
+                    nxt = raw_body_lines[lj]
+                    nxt_s = nxt.strip()
+                    if not nxt_s.startswith("//"):
+                        p_bal += nxt_s.count("(") - nxt_s.count(")")
+                        joined_parts.append(nxt_s)
+                    lj += 1
+                if p_bal <= 0:
+                    logical_lines.append((li, " ".join(p.strip() for p in joined_parts)))
+                    li = lj
+                    continue
+            logical_lines.append((li, rl0))
+            li += 1
+
+        active_decl_lhs = ""
+        for line_offset, raw_line in logical_lines:
             abs_ln = parent_body_ln + line_offset
             line = raw_line.strip()
             if not line:
@@ -2242,6 +2276,11 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                     raw_args = _split_args(mb.group(2))
                     _record_brace_call(callee, raw_args, [], in_loop, cur_guard, cur_guard_root, cur_is_err, loop_hdr_s=cur_loop_hdr)
 
+            # Track multi-line variable assignment LHS (e.g. `const unbiasedFrame = ... { gx: applyDeadzone(...) };`)
+            m_open_decl = re.match(r"^(?:const|let|var)\s+([A-Za-z_]\w*)\s*=(?!=)", line)
+            if m_open_decl and not line.rstrip().endswith(";"):
+                active_decl_lhs = m_open_decl.group(1)
+
             if not matched_call:
                 # Fallback: catch inline/nested calls to known functions with balanced parentheses
                 inline_hits = _find_inline_known_calls(line, known, fname)
@@ -2252,7 +2291,12 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                     if current_cell is not None:
                         current_cell["had_call"] = True
                     raw_args = _split_args(arg_str)
-                    _record_brace_call(callee, raw_args, [], in_loop, cur_guard, cur_guard_root, cur_is_err, loop_hdr_s=cur_loop_hdr)
+                    in_outs = [active_decl_lhs] if active_decl_lhs else []
+                    _record_brace_call(callee, raw_args, in_outs, in_loop, cur_guard, cur_guard_root, cur_is_err, loop_hdr_s=cur_loop_hdr)
+                    if in_outs:
+                        available_vars.update(in_outs)
+            if active_decl_lhs and line.rstrip().endswith(";"):
+                active_decl_lhs = ""
 
             # Buffer non-call executable lines into compact INLINE blocks (cleared if @cell finishes with no calls)
             if not matched_call:

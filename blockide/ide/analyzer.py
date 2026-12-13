@@ -2130,9 +2130,9 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 st0
                 and not st0.startswith(("//", "/*", "#", "--"))
                 and not re.match(r"^(?:if|for|while|switch|catch|else|try|function|class|struct|enum|return\s*\{)\b", st0)
+                and not re.search(r"=>\s*\{\s*$", st0)
                 and "(" in st0
                 and st0.count("(") > st0.count(")")
-                and not st0.rstrip().endswith("{")
             ):
                 p_bal = st0.count("(") - st0.count(")")
                 joined_parts = [rl0]
@@ -2303,7 +2303,7 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 is_ctrl_only = bool(re.match(r"^(?:if\b|for\b|while\b|loop\b|else\b|try\b|catch\b|}\s*(?:else|catch)\b|return\s+[A-Za-z0-9_\"']+;?$)", line))
                 if not is_ctrl_only and line not in ("{", "}", "};", ");", ")", "]"):
                     brace_inline_buf.append((abs_ln, raw_line))
-                elif brace_inline_buf and line in ("}", "};"):
+                elif brace_inline_buf and (is_ctrl_only or line in ("}", "};")):
                     _flush_brace_inline(in_loop, cur_guard, cur_guard_root, cur_is_err, cur_loop_hdr)
 
             # Update brace depth & push/pop loop and guard stacks
@@ -2336,6 +2336,8 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
                 if m_ident:
                     neg, ident, rest = m_ident.group(1), m_ident.group(2), m_ident.group(3)
                     resolved = local_aliases.get(ident, ident)
+                    if resolved in ("Boolean", "Number", "String", "Array", "Object", "Math", "JSON", "Date", "int", "float", "bool", "str"):
+                        resolved = ident
                     cond_disp = f"{neg}{resolved}{rest}".strip()
                     g_root = resolved.split(".")[0]
                 else:
@@ -2811,6 +2813,8 @@ def _build_graph_from_calls(
                     })
             elif guard_root in parent_param_names:
                 node_guard = f"{raw_guard} (env)"
+            else:
+                node_guard = raw_guard
 
         if nid not in created_nids:
             created_nids.add(nid)

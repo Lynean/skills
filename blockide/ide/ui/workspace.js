@@ -86,9 +86,11 @@ function renderWorkspaceTabs(uiState) {
     return 0;
   }
   bar.classList.add("visible");
-  bar.innerHTML = uiState.currentWorkspaceTabs.map((t, idx) =>
-    `<div class="ptab ${idx === uiState.activeTabIdx ? "active" : ""}" data-tidx="${idx}">${escHtml(t.name)} <span style="opacity:0.65;font-size:10px;">(${escHtml(t.lang)})</span></div>`
-  ).join("");
+  bar.innerHTML = uiState.currentWorkspaceTabs.map((t, idx) => {
+    const meta = t.fileCount ? `${t.lang || "code"} · ${t.fileCount}f` : (t.lang || "");
+    const metaHtml = meta ? ` <span style="opacity:0.65;font-size:10px;">(${escHtml(meta)})</span>` : "";
+    return `<div class="ptab ${idx === uiState.activeTabIdx ? "active" : ""}" data-tidx="${idx}">${escHtml(t.name)}${metaHtml}</div>`;
+  }).join("");
   bar.querySelectorAll(".ptab").forEach((el) => {
     el.addEventListener("click", () => activateWorkspaceTab(uiState, Number(el.dataset.tidx)));
   });
@@ -96,18 +98,89 @@ function renderWorkspaceTabs(uiState) {
   return tabCount;
 }
 
-// @desc Activates a specific workspace tab and renders its entry dataflow graph on the single canvas.
+// @desc Activates a specific workspace tab (loading lazy monorepo subfolders on demand) and renders its entry dataflow graph on the single canvas.
 // @in uiState: Object - Shared IDE state
 // @in idx: number - Zero-based tab index
 // @writes uiState: set activeTabIdx, currentAnalysis, navStack
 // @group Workspace | Tabs
-function activateWorkspaceTab(uiState, idx) {
+async function activateWorkspaceTab(uiState, idx) {
   const tab = uiState.currentWorkspaceTabs[idx];
   if (!tab) return;
   uiState.activeTabIdx = idx;
   uiState.currentProjectId = `local_${tab.id}`;
+  renderWorkspaceTabs(uiState);
+
+  if (tab.lazy && !tab.analysis) {
+    const banner = document.getElementById("testBanner");
+    if (banner) {
+      banner.className = "test-banner";
+      banner.textContent = `Analyzing ${tab.name}${tab.fileCount ? ` (${tab.fileCount} files)` : ""}...`;
+    }
+    const nl = document.getElementById("nodeLayer");
+    const ll = document.getElementById("labelLayer");
+    const svg = document.getElementById("wireSvg");
+    if (nl) nl.innerHTML = `<div style="padding:36px;color:var(--chrome-muted);font-size:13px;">Analyzing <strong>${escHtml(tab.name)}</strong>${tab.fileCount ? ` (${tab.fileCount} files)` : ""}...</div>`;
+    if (ll) ll.innerHTML = "";
+    if (svg) svg.innerHTML = "";
+
+    try {
+      let data = null;
+      if (tab.dirHandle) {
+        const supportedExt = /\.(py|js|mjs|cjs|jsx|ts|tsx|c|h|cpp|cc|cxx|hpp|ino|rs|go|java)$/i;
+        const ignoreDirSet = new Set(["node_modules", ".git", "__pycache__", "venv", ".venv", "dist", "build", ".idea", ".vscode"]);
+        const filesPayload = [];
+        const walkHandle = async (handle, prefix, topOnly) => {
+          for await (const [name, entry] of handle.entries()) {
+            if (filesPayload.length >= 250) return;
+            if (entry.kind === "directory") {
+              if (!topOnly && !ignoreDirSet.has(name) && !name.startsWith(".")) {
+                await walkHandle(entry, prefix ? `${prefix}/${name}` : name, false);
+              }
+            } else if (entry.kind === "file" && supportedExt.test(name)) {
+              const file = await entry.getFile();
+              filesPayload.push({ name, path: prefix ? `${prefix}/${name}` : name, content: await file.text() });
+            }
+          }
+        };
+        await walkHandle(tab.dirHandle, "", !!tab.topLevelOnly);
+        const res = await fetch("/api/analyze-files", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ files: filesPayload }),
+        });
+        data = await res.json();
+      } else {
+        const res = await fetch("/api/open-tab", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: tab.path, topLevelOnly: !!tab.topLevelOnly, lang: tab.lang || "" }),
+        });
+        data = await res.json();
+      }
+      if (uiState.activeTabIdx !== idx) return; // User switched to another tab while loading
+      if (!data || !data.ok) {
+        if (banner) { banner.className = "test-banner fail"; banner.textContent = `Could not analyze ${tab.name}: ${(data && data.error) || "Unknown error"}`; }
+        if (nl) nl.innerHTML = `<div style="padding:36px;color:#f87171;font-size:13px;">Could not analyze <strong>${escHtml(tab.name)}</strong>: ${escHtml((data && data.error) || "Unknown error")}</div>`;
+        return;
+      }
+      tab.analysis = data.analysis;
+      tab.entry = data.entry || (data.analysis && data.analysis.entry) || "";
+      tab.lang = data.lang || tab.lang;
+      tab.fileCount = data.fileCount || tab.fileCount;
+      tab.lazy = false;
+      if (banner) {
+        banner.className = "test-banner pass";
+        banner.textContent = `Loaded ${tab.name} (${tab.lang}, ${tab.fileCount} files) — ${uiState.currentWorkspaceTabs.length} module tabs available.`;
+      }
+    } catch (err) {
+      if (uiState.activeTabIdx !== idx) return;
+      if (banner) { banner.className = "test-banner fail"; banner.textContent = `Error loading ${tab.name}: ${err.message}`; }
+      return;
+    }
+  }
+
   uiState.currentAnalysis = tab.analysis;
-  uiState.navStack = [tab.entry || tab.analysis.entry];
+  uiState.navStack = [tab.entry || (tab.analysis && tab.analysis.entry)];
   uiState.lastTracedFns = [];
   uiState.blockVerifyResults = {};
   const pCfg = (tab.analysis && tab.analysis.presetConfig) || null;
@@ -135,7 +208,17 @@ function activateWorkspaceTab(uiState, idx) {
 async function refreshActiveGraphFromDisk(uiState, statusMsg) {
   const curScope = uiState.navStack[uiState.navStack.length - 1];
   const curTab = uiState.activeTabIdx;
-  if (uiState.currentLocalPaths) {
+  const activeTabObj = uiState.currentWorkspaceTabs && uiState.currentWorkspaceTabs[curTab];
+  if (activeTabObj && activeTabObj.path) {
+    activeTabObj.analysis = null;
+    activeTabObj.lazy = true;
+    await activateWorkspaceTab(uiState, curTab);
+    if (curScope && uiState.currentAnalysis && uiState.currentAnalysis.graphs[curScope]) {
+      uiState.navStack = curScope === uiState.currentAnalysis.entry ? [curScope] : [uiState.currentAnalysis.entry, curScope];
+      renderBreadcrumbs(uiState);
+      renderGraphPipeline(uiState, curScope);
+    }
+  } else if (uiState.currentLocalPaths && uiState.currentLocalPaths.length) {
     const r2 = await fetch("/api/open-path", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -144,8 +227,8 @@ async function refreshActiveGraphFromDisk(uiState, statusMsg) {
     const d2 = await r2.json();
     if (d2.ok) {
       uiState.currentWorkspaceTabs = d2.tabs || [];
-      activateWorkspaceTab(uiState, Math.min(curTab, Math.max(0, uiState.currentWorkspaceTabs.length - 1)));
-      if (curScope && uiState.currentAnalysis.graphs[curScope]) {
+      await activateWorkspaceTab(uiState, Math.min(curTab, Math.max(0, uiState.currentWorkspaceTabs.length - 1)));
+      if (curScope && uiState.currentAnalysis && uiState.currentAnalysis.graphs[curScope]) {
         uiState.navStack = curScope === uiState.currentAnalysis.entry ? [curScope] : [uiState.currentAnalysis.entry, curScope];
         renderBreadcrumbs(uiState);
         renderGraphPipeline(uiState, curScope);
@@ -201,7 +284,8 @@ async function openLocalDiskPath(uiState, pathStr) {
   banner.className = "test-banner pass";
   const tabNote = uiState.currentWorkspaceTabs.length > 1 ? ` - ${uiState.currentWorkspaceTabs.length} project tabs (${data.source})` : "";
   banner.textContent = `Local Disk: ${data.paths.join(", ")}${tabNote} - read directly from disk.`;
-  activateWorkspaceTab(uiState, 0);
+  const defaultIdx = typeof data.defaultTabIdx === "number" ? data.defaultTabIdx : 0;
+  await activateWorkspaceTab(uiState, defaultIdx);
   const opened = true;
   return opened;
 }
@@ -607,7 +691,8 @@ async function initWorkspaceControls(uiState) {
     }
     localOpt.textContent = `${rootFolder} (Local)`;
     selEl.value = "__active_local__";
-    activateWorkspaceTab(uiState, 0);
+    const defaultIdx = typeof data.defaultTabIdx === "number" ? data.defaultTabIdx : 0;
+  await activateWorkspaceTab(uiState, defaultIdx);
   };
 
   const openNativeFolderPicker = async () => {
@@ -615,10 +700,66 @@ async function initWorkspaceControls(uiState) {
     if (typeof window.showDirectoryPicker === "function") {
       try {
         const dirHandle = await window.showDirectoryPicker({ mode: "read" });
+        const topDirs = [];
+        let topFileCount = 0;
+        for await (const [name, entry] of dirHandle.entries()) {
+          if (entry.kind === "directory") {
+            if (!ignoreDirSet.has(name) && !name.startsWith(".") && name !== "ide" && name !== "skills") {
+              topDirs.push({ name, handle: entry });
+            }
+          } else if (entry.kind === "file" && supportedExt.test(name)) {
+            topFileCount++;
+          }
+        }
+        // Multi-folder / large monorepo: create lazy per-subfolder tabs immediately so huge repos open in <0.5s!
+        if (topDirs.length >= 2) {
+          topDirs.sort((a, b) => a.name.localeCompare(b.name));
+          const lazyTabs = [];
+          if (topFileCount > 0) {
+            lazyTabs.push({
+              id: "__top__",
+              name: `${dirHandle.name || "Root"} (top-level)`,
+              lang: "auto",
+              fileCount: topFileCount,
+              lazy: true,
+              topLevelOnly: true,
+              dirHandle,
+              analysis: null,
+            });
+          }
+          topDirs.forEach((d) => {
+            lazyTabs.push({
+              id: d.name,
+              name: d.name,
+              lang: "auto",
+              fileCount: 0,
+              lazy: true,
+              topLevelOnly: false,
+              dirHandle: d.handle,
+              analysis: null,
+            });
+          });
+          uiState.currentLocalPaths = [];
+          uiState.currentWorkspaceTabs = lazyTabs;
+          document.getElementById("btnReloadDisk").style.display = "none";
+          document.getElementById("btnTogglePlay").style.display = "none";
+          document.getElementById("playPane").classList.remove("visible");
+          const selEl = document.getElementById("projectSelect");
+          let localOpt = selEl.querySelector('option[value="__active_local__"]');
+          if (!localOpt) {
+            localOpt = document.createElement("option");
+            localOpt.value = "__active_local__";
+            selEl.insertBefore(localOpt, selEl.querySelector('option[value="__browse_local__"]'));
+          }
+          localOpt.textContent = `${dirHandle.name || "Local Folder"} (Local)`;
+          selEl.value = "__active_local__";
+          await activateWorkspaceTab(uiState, 0);
+          return;
+        }
         const filesPayload = [];
         const walk = async (handle, prefix) => {
           for await (const [name, entry] of handle.entries()) {
-            if (filesPayload.length >= 120) return;
+            if (filesPayload.length >= 160) return;
             if (entry.kind === "directory") {
               if (!ignoreDirSet.has(name) && !name.startsWith(".")) {
                 await walk(entry, prefix ? `${prefix}/${name}` : name);

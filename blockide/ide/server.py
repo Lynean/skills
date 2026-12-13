@@ -84,18 +84,52 @@ def _get_ext_map(extra_dir: Path | None = None) -> dict[str, str]:
     return ext_map
 
 
-def _collect_source_files(target: Path, ext_map: dict[str, str] | None = None) -> list[dict]:
+def _collect_source_files(target: Path, ext_map: dict[str, str] | None = None, top_level_only: bool = False) -> list[dict]:
     ext_map = ext_map or _get_ext_map(target if target.is_dir() else target.parent)
     files_data = []
     if target.is_file() and target.suffix.lower() in ext_map:
         files_data.append({"name": target.name, "path": str(target), "content": target.read_text(encoding="utf-8", errors="replace")})
     elif target.is_dir():
-        for fp in sorted(target.rglob("*")):
-            if any(part in IGNORE_DIRS for part in fp.parts):
-                continue
-            if fp.is_file() and fp.suffix.lower() in ext_map:
-                files_data.append({"name": fp.name, "path": str(fp), "content": fp.read_text(encoding="utf-8", errors="replace")})
+        if top_level_only:
+            for fp in sorted(target.iterdir()):
+                if fp.is_file() and fp.suffix.lower() in ext_map:
+                    files_data.append({"name": fp.name, "path": str(fp), "content": fp.read_text(encoding="utf-8", errors="replace")})
+        else:
+            for root_str, dirs, filenames in os.walk(target):
+                dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS and not d.startswith("."))
+                root_p = Path(root_str)
+                for fn in sorted(filenames):
+                    fp = root_p / fn
+                    if fp.suffix.lower() in ext_map:
+                        files_data.append({"name": fp.name, "path": str(fp), "content": fp.read_text(encoding="utf-8", errors="replace")})
     return files_data
+
+
+def _scan_dir_fast(target: Path, ext_map: dict[str, str], top_level_only: bool = False) -> tuple[int, str]:
+    """Fast filename-only scan returning (source_file_count, dominant_lang) without reading file contents."""
+    counts: dict[str, int] = {}
+    total = 0
+    if top_level_only:
+        try:
+            for fp in target.iterdir():
+                if fp.is_file():
+                    lid = ext_map.get(fp.suffix.lower())
+                    if lid:
+                        counts[lid] = counts.get(lid, 0) + 1
+                        total += 1
+        except OSError:
+            pass
+    else:
+        for _root, dirs, filenames in os.walk(target):
+            dirs[:] = [d for d in dirs if d not in IGNORE_DIRS and not d.startswith(".")]
+            for fn in filenames:
+                ext = Path(fn).suffix.lower()
+                lid = ext_map.get(ext)
+                if lid:
+                    counts[lid] = counts.get(lid, 0) + 1
+                    total += 1
+    lang = max(counts, key=counts.get) if counts else "python"
+    return total, lang
 
 
 def _analyze_file_bundle(files_data: list[dict], forced_lang: str = "", extra_dir: Path | None = None, preset: str = "") -> tuple[str, int, dict]:
@@ -159,34 +193,60 @@ def _analyze_local_paths(paths: list[Path]) -> dict:
                     "tabs": tabs,
                 }
 
-        # 2. Auto-discover multi-project subfolders when no top-level source files exist
-        top_files = [c for c in paths[0].iterdir() if c.is_file() and c.suffix.lower() in _get_ext_map(paths[0])]
-        if not top_files:
-            sub_tabs = []
-            for child in sorted(paths[0].iterdir(), key=lambda x: x.name.lower()):
-                if not child.is_dir() or child.name in IGNORE_DIRS or child.name.startswith(".") or child.name in ("ide", "skills"):
-                    continue
-                fdata = _collect_source_files(child)
-                if not fdata:
-                    continue
-                lang, fcount, analysis = _analyze_file_bundle(fdata)
-                if analysis.get("graphs"):
-                    sub_tabs.append({
-                        "id": child.name,
-                        "name": child.name,
-                        "lang": lang,
-                        "fileCount": fcount,
-                        "entry": analysis["entry"],
-                        "analysis": analysis,
-                    })
-            if len(sub_tabs) >= 2:
-                return {
-                    "ok": True,
-                    "source": "auto-subfolders",
-                    "paths": [str(p) for p in paths],
-                    "label": paths[0].name,
-                    "tabs": sub_tabs,
-                }
+        # 2. Fast-scan multi-project / large monorepo subfolders -> lazy on-demand tabs!
+        ext_map = _get_ext_map(paths[0])
+        top_count, top_lang = _scan_dir_fast(paths[0], ext_map, top_level_only=True)
+        sub_meta = []
+        total_sub_files = 0
+        for child in sorted(paths[0].iterdir(), key=lambda x: x.name.lower()):
+            if not child.is_dir() or child.name in IGNORE_DIRS or child.name.startswith(".") or child.name in ("ide", "skills"):
+                continue
+            cnt, slang = _scan_dir_fast(child, ext_map, top_level_only=False)
+            if cnt > 0:
+                sub_meta.append((child, cnt, slang))
+                total_sub_files += cnt
+
+        if len(sub_meta) >= 2 and (total_sub_files + top_count > 60 or top_count == 0):
+            lazy_tabs = []
+            if top_count > 0:
+                lazy_tabs.append({
+                    "id": "__top__",
+                    "name": f"{paths[0].name} (top-level)",
+                    "path": str(paths[0]),
+                    "topLevelOnly": True,
+                    "lang": top_lang,
+                    "fileCount": top_count,
+                    "lazy": True,
+                    "entry": "",
+                    "analysis": None,
+                })
+            for child, cnt, slang in sub_meta:
+                lazy_tabs.append({
+                    "id": child.name,
+                    "name": child.name,
+                    "path": str(child),
+                    "topLevelOnly": False,
+                    "lang": slang,
+                    "fileCount": cnt,
+                    "lazy": True,
+                    "entry": "",
+                    "analysis": None,
+                })
+            # Pick a fast, representative default tab (non-test, 2..80 files) so the first render is snappy
+            default_idx = 0
+            for i, t in enumerate(lazy_tabs):
+                nm = t["id"].lower()
+                if nm not in ("tests", "test", "docs", "examples", "scripts") and 2 <= t["fileCount"] <= 80:
+                    default_idx = i
+                    break
+            return {
+                "ok": True,
+                "source": "lazy-subfolders",
+                "paths": [str(p) for p in paths],
+                "label": paths[0].name,
+                "defaultTabIdx": default_idx,
+                "tabs": lazy_tabs,
+            }
 
     # 3. Single project folder or file(s) — split into tabs if multiple @entry pipelines exist!
     files_data = []
@@ -351,6 +411,31 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
                 updated_lines = orig_lines[: start_line - 1] + replacement_lines + orig_lines[end_line:]
                 file_path.write_text(eol.join(updated_lines) + eol, encoding="utf-8")
                 return self._send_json({"ok": True, "filePath": str(file_path)})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 500)
+
+        if parsed.path == "/api/open-tab":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            tab_path = Path(body.get("path", ""))
+            top_only = bool(body.get("topLevelOnly", False))
+            forced_lang = body.get("lang", "")
+            preset = body.get("preset", "")
+            if not tab_path.exists():
+                return self._send_json({"ok": False, "error": "Tab path does not exist on disk."}, 400)
+            try:
+                fdata = _collect_source_files(tab_path, top_level_only=top_only)
+                if not fdata:
+                    return self._send_json({"ok": False, "error": "No supported source files found in this folder."}, 400)
+                lang, fcount, analysis = _analyze_file_bundle(fdata, forced_lang=forced_lang, extra_dir=tab_path if tab_path.is_dir() else tab_path.parent, preset=preset)
+                return self._send_json({
+                    "ok": True,
+                    "lang": lang,
+                    "fileCount": fcount,
+                    "preset": analysis.get("preset", "pipeline"),
+                    "entry": analysis.get("entry", ""),
+                    "analysis": analysis,
+                })
             except Exception as exc:
                 return self._send_json({"ok": False, "error": str(exc)}, 500)
 

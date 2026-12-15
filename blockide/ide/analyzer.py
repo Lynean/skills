@@ -59,6 +59,60 @@ def load_language_packs(extra_dir: Path | None = None) -> dict[str, dict[str, An
     return packs
 
 
+IGNORE_DIRS: set[str] = {
+    "node_modules", ".git", "__pycache__", "venv", ".venv", "site-packages",
+    ".pio", "build", "dist", ".cache", "target", ".idea", ".vscode",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".blockide",
+}
+
+BUILTIN_EXT_MAP: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
+    ".ts": "javascript", ".tsx": "javascript",
+    ".c": "c", ".h": "c", ".cpp": "c", ".cc": "c", ".cxx": "c", ".hpp": "c", ".ino": "c",
+}
+
+
+def get_ext_map(extra_dir: Path | None = None) -> dict[str, str]:
+    """Return canonical extension -> language-id mapping combining built-ins and JSON language packs."""
+    ext_map = dict(BUILTIN_EXT_MAP)
+    for lid, pack in load_language_packs(extra_dir).items():
+        for ext in pack.get("extensions", []):
+            ext_map[ext.lower()] = lid
+    return ext_map
+
+
+def collect_project_files_by_lang(
+    target: Path,
+    extra_dir: Path | None = None,
+    include_tests: bool = False,
+) -> dict[str, list[dict[str, str]]]:
+    """Walk target skipping IGNORE_DIRS and hidden directories, grouping source files by language."""
+    import os as _os
+    ext_map = get_ext_map(extra_dir or (target if target.is_dir() else target.parent))
+    by_lang: dict[str, list[dict[str, str]]] = {}
+    if target.is_file():
+        lid = ext_map.get(target.suffix.lower())
+        if lid:
+            by_lang[lid] = [{"name": target.name, "path": str(target), "content": target.read_text(encoding="utf-8", errors="replace")}]
+        return by_lang
+    for root_str, dirs, filenames in _os.walk(target):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS and not d.startswith("."))
+        root_p = Path(root_str)
+        for fn in sorted(filenames):
+            if not include_tests and fn.lower().startswith("test"):
+                continue
+            fp = root_p / fn
+            lid = ext_map.get(fp.suffix.lower())
+            if lid:
+                try:
+                    content = fp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                by_lang.setdefault(lid, []).append({"name": fp.name, "path": str(fp), "content": content})
+    return by_lang
+
+
 def _resolve_lib_doc(pkg: str, attr: str) -> str:
     """Dynamically inspect real Python library docstrings via importlib + inspect.getdoc."""
     key = f"{pkg}.{attr}"
@@ -1698,7 +1752,10 @@ def _analyze_brace_lang(files: list[dict[str, str]], lang: str, lang_pack: dict[
     if lang_pack and lang_pack.get("fnPattern"):
         fn_pat = re.compile(lang_pack["fnPattern"], re.M)
     elif lang == "javascript":
-        fn_pat = re.compile(r"^[ \t]*(?:export\s+(?:default\s+)?)?(async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{", re.M)
+        fn_pat = re.compile(
+            r"^[ \t]*(?:export\s+(?:default\s+)?)?(async\s+)?function\s+([A-Za-z_]\w*)(?:<[^>\n]+>)?\s*\(([^)]*)\)(?:\s*:\s*[^\{=\n]+)?\s*\{",
+            re.M,
+        )
     else:
         fn_pat = re.compile(
             r"^[ \t]*(?:static\s+|inline\s+|constexpr\s+|virtual\s+|extern\s+)*(?:const\s+)?(?:unsigned\s+|signed\s+|struct\s+)?[A-Za-z_][\w:<>]*(?:\s*[*&]+)?\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)\s*\(([^)]*)\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?\{",
@@ -4028,6 +4085,234 @@ def check_annotation_coverage(
     }
 
 
+def analyze_multi_language(
+    files_by_lang: dict[str, list[dict[str, str]]],
+    extra_dir: Path | None = None,
+    preset: str = "",
+) -> dict[str, Any]:
+    """Analyze every language present in a project and merge into a unified multi-language analysis."""
+    if not files_by_lang:
+        return analyze_project([], "python", extra_dir=extra_dir, preset=preset)
+    if len(files_by_lang) == 1:
+        only_lang, only_files = next(iter(files_by_lang.items()))
+        res = analyze_project(only_files, only_lang, extra_dir=extra_dir, preset=preset)
+        for fn in res.get("functions", {}).values():
+            fn.setdefault("lang", only_lang)
+        res["languages"] = [only_lang]
+        res["languageCounts"] = {only_lang: len(only_files)}
+        return res
+
+    ordered = sorted(files_by_lang.items(), key=lambda kv: -len(kv[1]))
+    primary_lang = ordered[0][0]
+    merged_funcs: dict[str, dict[str, Any]] = {}
+    merged_graphs: dict[str, dict[str, Any]] = {}
+    merged_schemas: dict[str, Any] = {}
+    primary_res: dict[str, Any] | None = None
+    lang_counts: dict[str, int] = {}
+
+    for lid, flist in ordered:
+        lang_counts[lid] = len(flist)
+        sub = analyze_project(flist, lid, extra_dir=extra_dir, preset=preset)
+        if primary_res is None:
+            primary_res = sub
+        rename_map: dict[str, str] = {}
+        for fid, fn in sub.get("functions", {}).items():
+            fn_copy = dict(fn)
+            fn_copy["lang"] = lid
+            new_fid = fid if fid not in merged_funcs else f"{lid}__{fid}"
+            rename_map[fid] = new_fid
+            fn_copy["id"] = new_fid
+            merged_funcs[new_fid] = fn_copy
+        for gid, g in sub.get("graphs", {}).items():
+            new_gid = rename_map.get(gid, gid if gid not in merged_graphs else f"{lid}__{gid}")
+            g_copy = dict(g)
+            g_copy["id"] = new_gid
+            g_copy["lang"] = lid
+            if rename_map:
+                new_nodes = []
+                for n in g_copy.get("nodes", []):
+                    nc = dict(n)
+                    if nc.get("fn") in rename_map:
+                        nc["fn"] = rename_map[nc["fn"]]
+                    new_nodes.append(nc)
+                g_copy["nodes"] = new_nodes
+            merged_graphs[new_gid] = g_copy
+        for sk, sv in sub.get("schemas", {}).items():
+            merged_schemas[sk if sk not in merged_schemas else f"{lid}__{sk}"] = sv
+
+    assert primary_res is not None
+    return {
+        **primary_res,
+        "lang": primary_lang,
+        "languages": [l for l, _ in ordered],
+        "languageCounts": lang_counts,
+        "functions": merged_funcs,
+        "graphs": merged_graphs,
+        "schemas": merged_schemas,
+    }
+
+
+def find_blocks(analysis: dict[str, Any], query: str, top_k: int = 5) -> list[dict[str, Any]]:
+    """Zero-dependency keyword/token block finder for terminal AI agents."""
+    raw_q = (query or "").strip()
+    if not raw_q:
+        return []
+
+    def _toks(s: str) -> list[str]:
+        s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+        return [t for t in re.findall(r"[a-z0-9]+", s2.lower()) if len(t) >= 2]
+
+    q_lower = raw_q.lower()
+    q_toks = _toks(raw_q)
+    if not q_toks:
+        q_toks = [q_lower]
+
+    # Build caller map across all graphs
+    callers_of: dict[str, list[str]] = {}
+    for gid, g in analysis.get("graphs", {}).items():
+        for n in g.get("nodes", []):
+            fn_id = n.get("fn")
+            if fn_id and fn_id != gid:
+                lst = callers_of.setdefault(fn_id, [])
+                if gid not in lst:
+                    lst.append(gid)
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for fid, fn in analysis.get("functions", {}).items():
+        if fn.get("isLibrary") or fn.get("isSynthetic"):
+            continue
+        name_s = f"{fid} {fn.get('title', '')}".lower()
+        desc_s = str(fn.get("desc", "")).lower()
+        meta_s = " ".join([
+            str(fn.get("group") or ""),
+            " ".join(str(p) for p in fn.get("params", [])),
+            " ".join(str(o) for o in fn.get("outs", [])),
+            " ".join(f"{k} {v.get('type', '')} {v.get('desc', '')}" for k, v in (fn.get("ioDocs") or {}).items() if isinstance(v, dict)),
+        ]).lower()
+        file_s = str(fn.get("filePath") or fn.get("file") or "").lower()
+        code_s = str(fn.get("code", "")).lower()
+
+        score = 0.0
+        if q_lower in name_s:
+            score += 12.0
+        if q_lower in desc_s:
+            score += 9.0
+        if q_lower in code_s:
+            score += 4.0
+
+        name_toks = set(_toks(name_s))
+        desc_toks = set(_toks(desc_s))
+        meta_toks = set(_toks(meta_s))
+        file_toks = set(_toks(file_s))
+        code_toks = set(_toks(code_s))
+
+        matched_tokens = 0
+        for qt in q_toks:
+            hit = False
+            if qt in name_toks or any(qt in t for t in name_toks):
+                score += 6.0
+                hit = True
+            if qt in desc_toks or any(qt in t for t in desc_toks):
+                score += 5.0
+                hit = True
+            if qt in meta_toks or any(qt in t for t in meta_toks):
+                score += 3.0
+                hit = True
+            if qt in file_toks:
+                score += 2.0
+                hit = True
+            if qt in code_toks or qt in code_s:
+                score += 1.5
+                hit = True
+            if hit:
+                matched_tokens += 1
+
+        if score <= 0:
+            continue
+        if len(q_toks) > 1 and matched_tokens == len(q_toks):
+            score *= 1.35
+
+        scored.append((score, {
+            "id": fid,
+            "title": fn.get("title", fid),
+            "lang": fn.get("lang") or analysis.get("lang", ""),
+            "file": fn.get("file", ""),
+            "filePath": fn.get("filePath", ""),
+            "startLine": fn.get("startLine", 0),
+            "endLine": fn.get("endLine", 0),
+            "desc": fn.get("desc", ""),
+            "params": fn.get("params", []),
+            "outs": fn.get("outs", []),
+            "callers": callers_of.get(fid, [])[:8],
+            "score": round(score, 2),
+        }))
+
+    scored.sort(key=lambda item: (-item[0], item[1]["id"]))
+    return [item[1] for item in scored[:top_k]]
+
+
+def export_work_order(analysis: dict[str, Any], fn_id: str) -> dict[str, Any]:
+    """Export a public JSON work order for a single leaf block (zero hidden tests)."""
+    funcs = analysis.get("functions", {})
+    fn = funcs.get(fn_id)
+    if not fn:
+        # Case-insensitive or suffix match fallback
+        low = fn_id.lower()
+        for k, v in funcs.items():
+            if k.lower() == low or k.lower().endswith("." + low) or k.lower().endswith("__" + low):
+                fn_id, fn = k, v
+                break
+    if not fn:
+        return {"ok": False, "error": f"Block '{fn_id}' not found."}
+
+    lang = fn.get("lang") or analysis.get("lang", "")
+    callers = []
+    for gid, g in analysis.get("graphs", {}).items():
+        if any(n.get("fn") == fn_id for n in g.get("nodes", [])) and gid != fn_id:
+            callers.append(gid)
+
+    allowed_symbols = []
+    if fn_id in analysis.get("graphs", {}):
+        for n in analysis["graphs"][fn_id].get("nodes", []):
+            cfn = n.get("fn")
+            if cfn and cfn != fn_id and cfn not in allowed_symbols and not funcs.get(cfn, {}).get("isSynthetic"):
+                allowed_symbols.append(cfn)
+
+    code_lines = (fn.get("code") or "").splitlines()
+    signature = code_lines[0].strip() if code_lines else f"{fn_id}({', '.join(fn.get('params', []))})"
+    check_hint = (
+        f"python -c \"from pathlib import Path; import sys; sys.path.insert(0, 'ide'); "
+        f"import analyzer, spec_runner; ...\" (per-block @example supported for python/javascript; "
+        f"for {lang}, verify with BuildAnything run_verify / project test suite)"
+    )
+
+    return {
+        "ok": True,
+        "id": fn_id,
+        "name": fn.get("title", fn_id),
+        "lang": lang,
+        "file": fn.get("file", ""),
+        "filePath": fn.get("filePath", ""),
+        "startLine": fn.get("startLine", 0),
+        "endLine": fn.get("endLine", 0),
+        "signature": signature,
+        "desc": fn.get("desc", ""),
+        "group": fn.get("group") or "",
+        "params": fn.get("params", []),
+        "outs": fn.get("outs", []),
+        "ioDocs": fn.get("ioDocs", {}),
+        "visible_examples": fn.get("cases", []),
+        "allowed_symbols": allowed_symbols,
+        "constants": fn.get("constants", []),
+        "callers": callers,
+        "limits": {
+            "notes": fn.get("notes", []),
+            "hidden_tests_excluded": True,
+        },
+        "check_hint": check_hint,
+    }
+
+
 def _cli_main() -> None:
     import argparse
     import json as _json
@@ -4035,38 +4320,57 @@ def _cli_main() -> None:
 
     parser = argparse.ArgumentParser(description="Analyze a BlockIDE codebase and export its hierarchical .blockide/ YAML skeleton.")
     parser.add_argument("target", help="Folder or source file to analyze")
-    parser.add_argument("--lang", default="", help="Language override (python, javascript, c, rust, go, ...)")
+    parser.add_argument("--lang", default="", help="Language override (python, javascript, c, rust, go, java, ...)")
     parser.add_argument("--preset", default="", choices=["", "pipeline", "embedded", "webapp", "api", "fullstack", "pubsub"], help="Architecture preset (auto-detected if omitted)")
     parser.add_argument("--format", choices=["yaml", "json"], default="yaml", help="Output format")
     parser.add_argument("--write-skeleton", action="store_true", help="Write .blockide/index.yaml and .blockide/subsystems/*.yaml into target folder")
     parser.add_argument("--check-coverage", action="store_true", help="Verify 100%% of functions have BlockIDE @desc annotations (exits 1 if incomplete)")
+    parser.add_argument("--find", default="", help="Search blocks by keyword/phrase and return top matches (for terminal AI agents)")
+    parser.add_argument("--top-k", type=int, default=5, help="Max results for --find (default 5)")
+    parser.add_argument("--work-order", default="", help="Export a public JSON work order for a single leaf block ID")
     args = parser.parse_args()
 
     target = Path(args.target).resolve()
-    ext_map = {
-        ".py": "python",
-        ".js": "javascript", ".mjs": "javascript", ".jsx": "javascript", ".ts": "javascript", ".tsx": "javascript",
-        ".c": "c", ".h": "c", ".cpp": "c", ".cc": "c", ".cxx": "c", ".hpp": "c",
-        ".rs": "rust", ".go": "go",
-    }
+    base_dir = target.parent if target.is_file() else target
+    ext_map = get_ext_map(base_dir)
+
     if target.is_file():
         files = [{"name": target.name, "path": str(target), "content": target.read_text(encoding="utf-8", errors="replace")}]
         lang = args.lang or ext_map.get(target.suffix.lower(), "javascript")
-        base_dir = target.parent
+        res = analyze_project(files, lang, extra_dir=base_dir, preset=args.preset)
+        res["languages"] = [lang]
+        res["languageCounts"] = {lang: 1}
     else:
-        raw_files = sorted([p for p in target.rglob("*") if p.is_file() and p.suffix.lower() in ext_map and "node_modules" not in p.parts and ".git" not in p.parts and not p.name.lower().startswith("test")])
-        lang = args.lang
-        if not lang and raw_files:
-            counts: dict[str, int] = {}
-            for p in raw_files:
-                l = ext_map[p.suffix.lower()]
-                counts[l] = counts.get(l, 0) + 1
-            lang = max(counts, key=lambda k: counts[k])
-        lang = lang or "python"
-        files = [{"name": p.name, "path": str(p), "content": p.read_text(encoding="utf-8", errors="replace")} for p in raw_files if ext_map.get(p.suffix.lower()) == lang]
-        base_dir = target
+        by_lang = collect_project_files_by_lang(target, extra_dir=base_dir, include_tests=False)
+        if args.lang:
+            files = by_lang.get(args.lang, [])
+            res = analyze_project(files, args.lang, extra_dir=base_dir, preset=args.preset)
+            res["languages"] = [args.lang]
+            res["languageCounts"] = {args.lang: len(files)}
+        else:
+            res = analyze_multi_language(by_lang, extra_dir=base_dir, preset=args.preset)
 
-    res = analyze_project(files, lang, extra_dir=base_dir, preset=args.preset)
+    if args.find:
+        hits = find_blocks(res, args.find, top_k=max(1, args.top_k))
+        if args.format == "json":
+            print(_json.dumps({"query": args.find, "results": hits}, indent=2))
+        else:
+            if not hits:
+                print(f"No blocks matched '{args.find}'.")
+            for idx, h in enumerate(hits, 1):
+                loc = f"{h['filePath'] or h['file']}:L{h['startLine']}-L{h['endLine']}"
+                print(f"{idx}. {h['id']} [{h['lang']}] ({loc}) score={h['score']}")
+                if h["desc"]:
+                    print(f"   desc: {h['desc']}")
+                print(f"   in: {h['params']} | out: {h['outs']} | callers: {h['callers']}")
+        return
+
+    if args.work_order:
+        wo = export_work_order(res, args.work_order)
+        print(_json.dumps(wo, indent=2))
+        if not wo.get("ok"):
+            _sys.exit(1)
+        return
     if args.check_coverage:
         cov = check_annotation_coverage(res, base_dir=base_dir)
         status = "PASS" if cov["ok"] else "INCOMPLETE"

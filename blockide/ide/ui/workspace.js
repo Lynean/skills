@@ -1236,6 +1236,35 @@ async function initWorkspaceControls(uiState) {
     const banner = document.getElementById("testBanner");
     banner.className = "test-banner pass";
     banner.textContent = "Running sandbox tests & verifying @example blocks...";
+
+    if (uiState.currentLocalPaths && uiState.currentLocalPaths.length) {
+      const activeTab = (uiState.currentWorkspaceTabs || [])[uiState.activeTabIdx] || {};
+      const verifyPath = activeTab.path || uiState.currentLocalPaths[0];
+      const verifyRes = await fetch("/api/verify-blocks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: verifyPath,
+          lang: activeTab.lang && activeTab.lang !== "auto" ? activeTab.lang : "",
+          topLevelOnly: !!activeTab.topLevelOnly,
+        }),
+      }).then((r) => r.json());
+      if (!verifyRes.ok) {
+        banner.className = "test-banner fail";
+        banner.textContent = "VERIFY FAILED: " + (verifyRes.error || "Unknown error");
+        return;
+      }
+      uiState.blockVerifyResults = verifyRes.blocks || {};
+      if (uiState.navStack.length) renderGraphPipeline(uiState, uiState.navStack[uiState.navStack.length - 1]);
+      const vals = Object.entries(uiState.blockVerifyResults).filter(([k]) => k !== "__suite__").map(([, v]) => v);
+      const nPass = vals.filter((b) => b.status === "pass").length;
+      const nFail = vals.filter((b) => b.status === "fail").length;
+      const nSkip = vals.filter((b) => b.status === "not_checked").length;
+      banner.className = `test-banner ${nFail > 0 ? "fail" : "pass"}`;
+      banner.textContent = `Local Verify (${verifyRes.lang}): ${nPass} passed, ${nFail} failed, ${nSkip} not_checked.`;
+      return;
+    }
+
     const [testRes, verifyRes] = await Promise.all([
       fetch(`/api/test?project=${encodeURIComponent(uiState.currentProjectId)}`).then((r) => r.json()),
       fetch(`/api/verify-blocks?project=${encodeURIComponent(uiState.currentProjectId)}`).then((r) => r.json()),
@@ -1244,9 +1273,13 @@ async function initWorkspaceControls(uiState) {
       uiState.blockVerifyResults = verifyRes.blocks;
       if (uiState.navStack.length) renderGraphPipeline(uiState, uiState.navStack[uiState.navStack.length - 1]);
     }
-    const verifiedCount = Object.values(uiState.blockVerifyResults).filter((b) => b.status === "pass").length;
+    const vals = Object.entries(uiState.blockVerifyResults || {}).filter(([k]) => k !== "__suite__").map(([, v]) => v);
+    const verifiedCount = vals.filter((b) => b.status === "pass").length;
+    const notCheckedCount = vals.filter((b) => b.status === "not_checked").length;
     banner.className = `test-banner ${testRes.ok ? "pass" : "fail"}`;
-    banner.textContent = (testRes.ok ? "PASS: " : "FAIL: ") + testRes.output + (verifiedCount ? `  |  Per-block @example badges verified: ${verifiedCount}` : "");
+    banner.textContent = (testRes.ok ? "PASS: " : "FAIL: ") + testRes.output
+      + (verifiedCount ? `  |  @example passed: ${verifiedCount}` : "")
+      + (notCheckedCount ? `  |  not_checked: ${notCheckedCount}` : "");
   });
 
   // Live Web Snake Sandbox tester

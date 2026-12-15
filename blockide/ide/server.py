@@ -69,20 +69,12 @@ PROJECTS = {
 }
 
 
-IGNORE_DIRS = {"node_modules", ".git", "__pycache__", "venv", ".venv", "dist", "build", ".idea", ".vscode"}
-BUILTIN_EXT_MAP = {
-    ".py": "python",
-    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript", ".ts": "javascript", ".tsx": "javascript",
-    ".c": "c", ".h": "c", ".cpp": "c", ".cc": "c", ".cxx": "c", ".hpp": "c", ".ino": "c",
-}
+IGNORE_DIRS = _analyzer_mod.IGNORE_DIRS
+BUILTIN_EXT_MAP = _analyzer_mod.BUILTIN_EXT_MAP
 
 
 def _get_ext_map(extra_dir: Path | None = None) -> dict[str, str]:
-    ext_map = dict(BUILTIN_EXT_MAP)
-    for lid, pack in load_language_packs(extra_dir).items():
-        for ext in pack.get("extensions", []):
-            ext_map[ext.lower()] = lid
-    return ext_map
+    return _fresh_analyzer().get_ext_map(extra_dir)
 
 
 def _collect_source_files(target: Path, ext_map: dict[str, str] | None = None, top_level_only: bool = False) -> list[dict]:
@@ -644,6 +636,28 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as exc:
                 return self._send_json({"ok": False, "error": str(exc)}, 500)
 
+        if parsed.path == "/api/verify-blocks":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            target_str = (body.get("path") or "").strip()
+            forced_lang = (body.get("lang") or "").strip()
+            top_only = bool(body.get("topLevelOnly", False))
+            approved_cmd = body.get("testCmd") if isinstance(body.get("testCmd"), list) else None
+            if not target_str or not Path(target_str).exists():
+                return self._send_json({"ok": False, "error": "Local project path does not exist."}, 400)
+            target_p = Path(target_str)
+            try:
+                fdata = _collect_source_files(target_p, top_level_only=top_only)
+                if not fdata:
+                    return self._send_json({"ok": False, "error": "No supported source files found."}, 400)
+                lang, _fc, analysis = _analyze_file_bundle(fdata, forced_lang=forced_lang, extra_dir=target_p if target_p.is_dir() else target_p.parent)
+                ext_map = _get_ext_map(target_p if target_p.is_dir() else target_p.parent)
+                file_paths = [Path(f["path"]) for f in fdata if ext_map.get(Path(f["name"]).suffix.lower()) == lang]
+                per_block = verify_project_blocks(lang, file_paths, analysis["functions"], approved_cmd)
+                return self._send_json({"ok": True, "lang": lang, "blocks": per_block})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, 500)
+
         if parsed.path == "/api/mkdir":
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
@@ -1049,7 +1063,7 @@ class IdeHandler(http.server.SimpleHTTPRequestHandler):
                 return self._send_json({"ok": False, "error": "Unknown project"}, 400)
             meta = PROJECTS[pid]
             file_paths = [ROOT / r for r in meta["files"]]
-            files_data = [{"name": fp.name, "content": fp.read_text(encoding="utf-8") if fp.exists() else ""} for fp in file_paths]
+            files_data = [{"name": fp.name, "path": str(fp), "content": fp.read_text(encoding="utf-8") if fp.exists() else ""} for fp in file_paths]
             analysis = analyze_project(files_data, meta["lang"])
             per_block = verify_project_blocks(meta["lang"], file_paths, analysis["functions"], meta["test_cmd"])
             return self._send_json({"ok": True, "blocks": per_block})

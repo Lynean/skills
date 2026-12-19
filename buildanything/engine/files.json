@@ -87,6 +87,7 @@
  "engine/buildanything/viewer.py",
  "engine/buildanything/workflow.py",
  "engine/buildanything/workspace.py",
+ "engine/files.json",
  "references/engineering.md",
  "references/existing-projects.md",
  "scripts/browse.mjs",

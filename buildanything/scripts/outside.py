@@ -54,7 +54,9 @@ the request. Merge points with one cause. Worst first, at most 25, as a numbered
 goes wrong; the fix. Don't invent problems: "No problems found" is an acceptable answer."""
 
 REVIEW = """Review the work in this folder against its request. REQUEST.md holds the request; the other files are the
-work. Read only: change nothing, run nothing, don't look outside this folder.
+work. Read only: change nothing, run nothing, don't look outside this folder. Only the named files were copied into this
+flat review folder (other repo files and subdirectories are intentionally omitted); judge the provided files themselves,
+not missing sibling folders or whether they execute here.
 Look for real faults: concrete steps with concrete values that give a wrong result, lose data, or leave out a point of
 the request. Follow the code for each. Give for each: the exact steps, what happens, what the request says, and the file
 and line. Rank by how much it would hurt the people using it. Leave out style and anything you could not trace in the

@@ -53,10 +53,18 @@ def prepare(root: Path, command: list[str], files: list[str], mistake: Any) -> d
     return {"file": target.relative_to(base).as_posix(), "old": mistake["old"], "new": mistake["new"]}
 
 
-def _run(command: list[str], folder: Path, timeout_s: int) -> tuple[int | None, str]:
+def _run(command: list[str], folder: Path, timeout_s: int, copy_root: Path | None = None, dep_paths: list[Path] | None = None) -> tuple[int | None, str]:
     try:
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        if dep_paths:
+            head = [str(folder)]
+            if copy_root and str(copy_root) != str(folder):
+                head.append(str(copy_root))
+            existing = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+            tail = [str(p) for p in dep_paths]
+            env["PYTHONPATH"] = os.pathsep.join([*head, *existing, *tail])
         # No cached bytecode: a same-length edit within one second would otherwise run the old code
-        done = subprocess.run(command, cwd=folder, capture_output=True, text=True, errors="replace", timeout=timeout_s, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        done = subprocess.run(command, cwd=folder, capture_output=True, text=True, errors="replace", timeout=timeout_s, env=env)
         return done.returncode, f"{done.stdout or ''}\n{done.stderr or ''}"
     except (subprocess.TimeoutExpired, OSError):
         return None, ""
@@ -70,10 +78,17 @@ def _as_comment(suffix: str, old: str) -> str:
     return "".join("\n" + form.replace("{}", line) for line in old.splitlines()) + "\n"
 
 
-def catches(root: Path, command: list[str], cwd_rel: str, files: list[str], mistakes: list[dict[str, str]], timeout_s: int, fails_with: str = "") -> dict[str, Any]:
+def catches(root: Path, command: list[str], cwd_rel: str, files: list[str], mistakes: list[dict[str, str]], timeout_s: int, fails_with: str = "", deps: list[str] | None = None) -> dict[str, Any]:
     """{caught, why, tries: [{file, old, new, caught, why}]}. caught means every mistake was. fails_with is text the check
-    prints when it really fails; without it, a broken copy that doesn't compile would look like a caught mistake."""
+    prints when it really fails; without it, a broken copy that doesn't compile would look like a caught mistake.
+    Optional deps are relative paths under root appended to PYTHONPATH after the isolated copy so untouched heavy modules resolve."""
     base = Path(root).resolve()
+    dep_paths: list[Path] = []
+    for rel in (deps or []):
+        dp = (base / rel).resolve()
+        if not dp.is_relative_to(base) or not dp.exists():
+            raise ControlError(f"dep {rel!r} isn't in {base}.")
+        dep_paths.append(dp if dp.is_dir() else dp.parent)
     tries: list[dict[str, Any]] = []
     for mistake in [None, *mistakes]:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -86,7 +101,7 @@ def catches(root: Path, command: list[str], cwd_rel: str, files: list[str], mist
                     place.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(path, place)
             if mistake is None:
-                if _run(command, folder, timeout_s)[0] != 0:
+                if _run(command, folder, timeout_s, copy_root=copy, dep_paths=dep_paths)[0] != 0:
                     return {"caught": False, "tries": [], "why": "The check doesn't pass on a copy holding only the files it lists, so it relies on something not listed in files."}
                 continue
             broken = copy / mistake["file"]
@@ -97,12 +112,12 @@ def catches(root: Path, command: list[str], cwd_rel: str, files: list[str], mist
             wrong, comment = text.replace(mistake["old"], mistake["new"]), _as_comment(broken.suffix, mistake["old"])
             with open(broken, "w", encoding="utf-8", newline="") as f:
                 f.write(wrong + comment)
-            code, said = _run(command, folder, timeout_s)
+            code, said = _run(command, folder, timeout_s, copy_root=copy, dep_paths=dep_paths)
             fooled = False
             if code == 0 and comment:
                 with open(broken, "w", encoding="utf-8", newline="") as f:
                     f.write(wrong)
-                fooled = _run(command, folder, timeout_s)[0] not in (0, None)
+                fooled = _run(command, folder, timeout_s, copy_root=copy, dep_paths=dep_paths)[0] not in (0, None)
             if code is None:
                 caught, why = False, "The check didn't finish on the broken copy."
             elif code == 0:
@@ -113,21 +128,38 @@ def catches(root: Path, command: list[str], cwd_rel: str, files: list[str], mist
                 caught, why = True, "The check passes on the real code and fails with the mistake in place."
             tries.append({"file": mistake["file"], "old": mistake["old"][:300], "new": mistake["new"][:300], "caught": caught, "why": why})
     missed = [t for t in tries if not t["caught"]]
-    return {"caught": not missed, "tries": tries,
-            "why": f"Caught all {len(tries)} planted mistakes." if not missed else f"Missed {len(missed)} of {len(tries)} planted mistakes."}
+    by_file: dict[str, list[bool]] = {}
+    for t in tries:
+        by_file.setdefault(t["file"], []).append(bool(t["caught"]))
+    warnings = [
+        f"Every planted mistake in {fname} was missed — check whether a test or helper inserts the original repo ahead of the isolated copy on sys.path."
+        for fname, results in by_file.items()
+        if results and not any(results)
+    ]
+    out: dict[str, Any] = {
+        "caught": not missed,
+        "tries": tries,
+        "why": f"Caught all {len(tries)} planted mistakes." if not missed else f"Missed {len(missed)} of {len(tries)} planted mistakes.",
+    }
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 def check(root: Path, p: dict[str, Any]) -> dict[str, Any]:
     """The same test of a check for work that keeps no project record. Nothing is stored."""
     command, files, mistakes = p.get("command"), p.get("files"), p.get("mistakes")
+    deps = p.get("deps") or []
     if not all(isinstance(x, list) and x for x in (command, files, mistakes)) or not all(isinstance(x, str) for x in [*command, *files]):
         raise ControlError("Give command, files and mistakes, each as a list.")
+    if not isinstance(deps, list) or not all(isinstance(x, str) for x in deps):
+        raise ControlError("deps must be a list of relative paths.")
     base = Path(root).resolve()
     folder = (base / str(p.get("cwd_rel") or ".")).resolve()
-    for place in [folder, *(base / f for f in files)]:
+    for place in [folder, *(base / f for f in files), *(base / d for d in deps)]:
         if not place.resolve().is_relative_to(base) or not place.exists():
             raise ControlError(f"{place} isn't in {base}.")
-    found = catches(base, command, folder.relative_to(base).as_posix(), files, [prepare(base, command, files, m) for m in mistakes], int(p.get("timeout_s") or 120), str(p.get("fails_with") or ""))
+    found = catches(base, command, folder.relative_to(base).as_posix(), files, [prepare(base, command, files, m) for m in mistakes], int(p.get("timeout_s") or 120), str(p.get("fails_with") or ""), deps=deps)
     return {**found, "missed": [t for t in found["tries"] if not t["caught"]]}
 
 

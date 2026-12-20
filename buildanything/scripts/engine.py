@@ -14,15 +14,18 @@ PACKAGED = Path(__file__).resolve().parents[1] / "engine"
 
 
 def is_checkout(folder):
-    return (folder / "skills/buildanything/engine/buildanything/cli.py").is_file() or (folder / "backend/buildanything/cli.py").is_file()
+    return (
+        ((folder / "skills/package.py").is_file() and (folder / "skills/buildanything/engine/buildanything/cli.py").is_file())
+        or (folder / "backend/buildanything/cli.py").is_file()
+    )
 
 
 def checkouts():
-    yield from Path(__file__).resolve().parents
     try:
         yield Path(json.loads((PACKAGED / "installed_from.json").read_text(encoding="utf-8"))["checkout"])
     except (OSError, ValueError, KeyError):
         pass
+    yield from Path(__file__).resolve().parents
 
 
 def locate():
@@ -35,7 +38,7 @@ def locate():
         eng = home / "skills/buildanything/engine" if (home / "skills/buildanything/engine/buildanything/cli.py").is_file() else home / "backend"
         return eng, sys.executable, home / "projects"
     if (PACKAGED / "buildanything/cli.py").is_file():
-        home = next((c for c in checkouts() if (c / "projects").is_dir()), None)
+        home = next((c for c in checkouts() if is_checkout(c) and (c / "projects").is_dir()), None)
         projects = (home / "projects") if home else (Path.home() / "BuildAnything" / "projects")
         return PACKAGED, sys.executable, projects
     raise SystemExit("This copy of the skill has no engine in it. Install it again from the packaged version.")

@@ -26,7 +26,7 @@ Pick the lightest matching lane first — never run heavy build ceremony on an e
 
 Before building something new from a loose idea, picture the person using it for a normal month: who uses it, where and on what, what they have already, what goes wrong, and which cases don't fit the simple rule. Then send one short message and wait for the answer:
 - At most four questions, only where a wrong guess would make the result useless.
-- Your guesses for everything else that matters, so they can just say yes.
+- Your guesses for everything else that matters — including `Teach as we go? (yes)` (skip teaching on quick fixes or benchmark runs) — so they can just say yes.
 
 Skip this when the request already settles those things. If nobody can answer, state your guesses and go on.
 
@@ -63,4 +63,5 @@ Read [working with the engine](references/existing-projects.md), then keep the r
 - **Say only what was shown.** A check that can't fail proves nothing. Paper, simulation and software results are not results from the real device. Report failures, skipped steps and things you couldn't test.
 - **Stop for the person before** spending money; flashing, energizing or moving hardware; publishing, sending or deleting; or changing the project's goal, unless they already authorized that exact action. Carry on with everything else, and don't invent other approvals. Leave tests that need a person until last.
 - Respect the person's existing files, layout and directives. Ask only for decisions that materially affect the work.
+- **Teach inline by default (`brain_note.py`).** Teaching is on unless the person says no (always off for benchmark runs or trivial quick fixes). Run `python <skill>/scripts/brain_note.py --index` once to see what's already in the shared vault (link `[[slug]]` instead of repeating it). At real engineering decisions or caught bugs, explain **What → Why → What breaks if changed** in 3–5 plain lines and save via `python <skill>/scripts/brain_note.py` (writes to `DIGITAL_BRAIN_VAULT` if set, else `~/BuildAnything/brain` without blocking). List saved notes in the final summary.
 - Finish with links to what was made, what was checked, what is uncertain, and the next useful step.

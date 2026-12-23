@@ -9,25 +9,27 @@ Help the developer genuinely own what was built — and compound reusable engine
 
 ## Core Rules
 
-1. **Teach at decision points, not every edit.**
-   Only pause to teach when a real trade-off, architecture choice, datasheet catch, or root-cause bug occurs. Use 3–5 lines:
+1. **Check what the developer already knows (once per session).**
+   Run `python <skill>/scripts/brain_note.py --index` once at session start. If a topic already has a note in the vault, link `[[slug]]` instead of re-explaining it.
+2. **Teach at decision points, not every edit.**
+   Only pause to explain when a real trade-off, architecture choice, datasheet catch, or root-cause bug occurs. Use 3–5 lines:
    - **What we chose:** concrete value/design.
    - **Why:** exact spec, constraint, or failure that forced it.
    - **What breaks if changed later:** the invariant to watch next time.
-2. **Keep project truth separate from personal brain.**
+3. **One shared global brain, zero blocking.**
    - Project files (`PLAN.md`, `bom.json`, `verify_design.py`, `ledger/`) own *this* project's live state.
-   - The personal vault (Obsidian) owns **reusable cross-project mental models, failure modes, and milestone handovers** linked back to the project/datasheet. Never copy raw `PLAN.md` or BOM tables into the vault.
-3. **Only save verified lessons.**
+   - Reusable lessons go straight to `DIGITAL_BRAIN_VAULT` (Obsidian) if set, or one shared user folder (`~/BuildAnything/brain`) if unset — so every new project remembers what you already learned, and **never blocks a build waiting for a vault path** (just note once at handover that setting `DIGITAL_BRAIN_VAULT` points it at Obsidian). Never duplicate raw `PLAN.md` or BOM tables into the vault.
+4. **Only save verified lessons.**
    Mark any unverified hypothesis explicitly as `Unverified`. Never save guessed numbers as facts.
-4. **Confirm before writing to an external vault** unless the user asked to save notes or already configured `DIGITAL_BRAIN_VAULT`.
 
-## Saving Notes (`scripts/brain_note.py`)
-
-Write structured Obsidian-compatible Markdown notes with YAML frontmatter (`date`, `type`, `project`, `tags`, `source`):
+## Indexing & Saving Notes (`scripts/brain_note.py`)
 
 ```bash
+# 1. Check existing notes once per session (compact [[slug]] — Title [tags] list)
+python <skill>/scripts/brain_note.py --index
+
+# 2. Save a new distilled lesson (writes to DIGITAL_BRAIN_VAULT or ~/BuildAnything/brain)
 python <skill>/scripts/brain_note.py \
-  --vault "${DIGITAL_BRAIN_VAULT:-./docs/brain}" \
   --title "LiPo 0.5C Charge Limit on Ultra-Small Cells" \
   --type lesson \
   --project "MouseRing CDE3301" \

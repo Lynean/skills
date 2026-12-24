@@ -11,7 +11,7 @@ python <skill>/scripts/engine.py projects
 The engine is packaged with the skill and runs on plain Python 3.11+. On a computer that has the BuildAnything source it was installed from, the launcher uses that live copy and its `projects` folder; elsewhere projects live in `~/BuildAnything/projects`. `--data-dir <folder>` before the command or `BUILDANYTHING_DATA` changes that, and `BUILDANYTHING_HOME` names a specific source folder. Exit code 3 means the engine could not start, with the reason. A command that needs a part left out of the package says so. Never invoke `run`, `advance`, `talk`, AI code generation, or model-provider checks; those call the application's own paid models.
 
 ```text
-python <skill>/scripts/engine.py create --name "Desk lamp" --aim "Toggle a USB lamp with two claps" --gate-profile advisory --builder-mode external_ai
+python <skill>/scripts/engine.py create --name "Desk lamp" --aim "Toggle a USB lamp with two claps" --gate-profile advisory --builder-mode external_ai [--workspace /path/to/existing/repo]
 python <skill>/scripts/engine.py cobuilder <id> context
 python <skill>/scripts/engine.py cobuilder <id> plan --params <json>
 python <skill>/scripts/engine.py confirm <id> --ids <id,id>
@@ -52,6 +52,8 @@ Work goes round this loop: `cobuilder plan`, build, `cobuilder verify` with `fil
 When the person asks to see the project, run `view <id>`. It opens a small read-only page, which later commands keep current. Don't open it unasked.
 
 Example parameters:
+
+`cobuilder log` allowed `kind` values: `started`, `step`, `deliverable`, `completed`, `note` (`note` works even while paused; use `cobuilder verify` for real test results). When `--workspace` is set on `create`, `rootPath` points to that external repo for `verify`, `files`, and `read`, while the ledger stays in `<data-dir>/<id>`.
 
 ```json
 {"kind":"step","department":"Software","title":"Define gesture interface","summary":"Documented units and timing","files":["software/interface.md"]}

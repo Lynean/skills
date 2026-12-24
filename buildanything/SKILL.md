@@ -1,6 +1,6 @@
 ---
 name: buildanything
-description: Design and build hardware, firmware, and software projects with sourced engineering decisions, agreed interfaces, requirement evidence, and resumable project records. Use for product co-building or continuing a BuildAnything project.
+description: Design, build, and debug hardware, firmware, and software projects (including pasted errors, stack traces, and failing tests) with sourced engineering decisions, agreed interfaces, requirement evidence, and resumable project records. Use for product co-building, fixing failures, or continuing a BuildAnything project.
 ---
 
 # BuildAnything
@@ -15,6 +15,7 @@ Pick the lightest matching lane first — never run heavy build ceremony on an e
 
 | Task shape | Route |
 |---|---|
+| **Pasted Error / Failing Test** | **2-tier error triage** ([bring-up & forensics](references/bringup.md)): check side effects, reproduce first when safe. **Tier 1** (verified mechanical typo/missing import/wrong key at definition, 1 file, no `.get()`/`try`/`None`-guard masking) → fix, prove `fail → pass`, run existing test suite (skips `mistakes` & blind review). **Tier 2** (ambiguous, >1 file, masking/interface/test edit, Attempt #2+, or remote-only) → full forensics loop. |
 | **Explore / Proposal / Research** | Read-only investigation with sourced trade-offs and open risks. Stop when the proposal or answer is complete. |
 | **Prototype / Spike** | Isolated disposable test to answer one empirical question cheaply; label it non-production. |
 | **Build (Software)** | **Short path** below (no project ledger). |

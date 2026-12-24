@@ -18,6 +18,7 @@ from . import (
     changes,
     ci,
     cloud,
+    cobuilder,
     compat,
     connectors as conn,
     datasheets,
@@ -183,11 +184,26 @@ class BuildAnythingEngine:
         gate_profile: str | None = None,
         builder_mode: str | None = None,
         actor: str | None = None,
+        workspace_path: str | None = None,
     ) -> dict[str, Any]:
         from . import workflow as wf
 
         if not name.strip():
             raise EngineError("A project needs a name.")
+        resolved_ws: str | None = None
+        if workspace_path is not None and str(workspace_path).strip():
+            ws = Path(str(workspace_path)).expanduser().resolve()
+            if not ws.is_dir():
+                raise EngineError(f"--workspace directory does not exist: {workspace_path}")
+            home = Path.home().resolve()
+            data_root = self.root.resolve()
+            if ws == ws.parent:
+                raise EngineError(f"--workspace cannot be a filesystem root: {ws}")
+            if ws == home:
+                raise EngineError(f"--workspace cannot be your home directory: {ws}")
+            if ws == data_root or data_root in ws.parents or ws in data_root.parents:
+                raise EngineError(f"--workspace ({ws}) must not overlap with projects data_dir ({data_root}).")
+            resolved_ws = str(ws)
         slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60] or "project"
         project_id = f"{slug}-{uuid.uuid4().hex[:6]}"
         path = self.root / project_id
@@ -195,7 +211,10 @@ class BuildAnythingEngine:
         workspace.write_git_files(path)
         led = Ledger(path)
         who = _actor(actor)
-        led.append(who, "project.created", name=name.strip(), aim=aim.strip(), scope=scope.strip())
+        created_fields: dict[str, Any] = {"name": name.strip(), "aim": aim.strip(), "scope": scope.strip()}
+        if resolved_ws:
+            created_fields["workspace"] = resolved_ws
+        led.append(who, "project.created", **created_fields)
         if limit_usd is not None:
             if limit_usd <= 0:
                 raise EngineError("limit_usd must be positive.")
@@ -1319,15 +1338,15 @@ class BuildAnythingEngine:
     def list_files(self, project_id: str, path: str = "") -> dict[str, Any]:
         led = self.ledger(project_id)
         try:
-            return files.listing(led.root, path)
-        except files.FilesError as exc:
+            return files.listing(cobuilder.code_root(led), path)
+        except (files.FilesError, cobuilder.CobuilderError) as exc:
             raise EngineError(str(exc)) from exc
 
     def read_file(self, project_id: str, path: str, start: int = 0, max_chars: int = 24000) -> dict[str, Any]:
         led = self.ledger(project_id)
         try:
-            target = files.inside(led.root, path)
-        except files.FilesError as exc:
+            target = files.inside(cobuilder.code_root(led), path)
+        except (files.FilesError, cobuilder.CobuilderError) as exc:
             raise EngineError(str(exc)) from exc
         if target.is_dir():
             return self.list_files(project_id, path)

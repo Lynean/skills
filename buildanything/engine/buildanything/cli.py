@@ -62,6 +62,7 @@ def _parser() -> argparse.ArgumentParser:
     p_create.add_argument("--limit", type=float, default=None, help="AI spend limit in USD.")
     p_create.add_argument("--gate-profile", choices=["rapid", "advisory", "strict"], default=None, help="Gate enforcement profile (rapid, advisory, strict).")
     p_create.add_argument("--builder-mode", choices=["hybrid", "external_ai", "internal_agents"], default=None, help="Builder mode (hybrid, external_ai, internal_agents).")
+    p_create.add_argument("--workspace", default=None, help="Optional existing external code directory (ledger stays in data-dir).")
 
     # status
     p_status = sub.add_parser("status", help="Show compact project status snapshot.")
@@ -228,6 +229,7 @@ def _main(argv: list[str] | None = None) -> int:
                     gate_profile=args.gate_profile,
                     builder_mode=args.builder_mode,
                     actor="cli",
+                    workspace_path=args.workspace,
                 )
             )
         elif args.cmd == "status":

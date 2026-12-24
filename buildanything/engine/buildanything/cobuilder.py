@@ -26,10 +26,38 @@ class CobuilderError(LedgerError):
     pass
 
 
-def _enforce_authority(ledger: Ledger, kind: str, actor: Actor) -> None:
+def code_root(ledger: Ledger) -> Path:
+    """Return the project's code workspace: external --workspace path if recorded, else ledger.root.
+    Fails closed if an external workspace is missing or now resolves to a disallowed location
+    (filesystem root, home directory, or overlapping the projects data directory)."""
+    meta = getattr(ledger.state(), "meta", None) or {}
+    raw = str(meta.get("workspace") or "").strip()
+    if not raw:
+        return ledger.root.resolve()
+    ws = Path(raw).expanduser()
+    if not ws.is_dir():
+        raise CobuilderError(
+            f"Recorded external workspace does not exist on this machine: {ws}. "
+            "Restore that folder or create a new project pointing to the current path."
+        )
+    resolved = ws.resolve()
+    if resolved == resolved.parent:
+        raise CobuilderError(f"Recorded external workspace resolves to filesystem root: {resolved}")
+    try:
+        if resolved == Path.home().resolve():
+            raise CobuilderError(f"Recorded external workspace resolves to home directory: {resolved}")
+    except RuntimeError:
+        pass
+    data_dir = ledger.root.resolve().parent
+    if resolved == data_dir or data_dir in resolved.parents or resolved in data_dir.parents:
+        raise CobuilderError(f"Recorded external workspace overlaps the BuildAnything data directory: {resolved}")
+    return resolved
+
+
+def _enforce_authority(ledger: Ledger, kind: str, actor: Actor, *, commit: bool = False) -> None:
     """Enforce the kill-switch and builder_mode for every Co-Builder action. The caller's name never lifts them, because an
     agent chooses its own name: a person who wants work to go on resumes the project first."""
-    if kind == "note":
+    if kind == "note" and not commit:
         return
     if hq.paused(ledger.events()):
         raise CobuilderError("Project is paused by human kill-switch. Resume the project before continuing Co-Builder work.")
@@ -49,10 +77,13 @@ def _normalize_files(root: Path, paths: list[str] | None) -> list[str]:
         try:
             resolved = p.resolve() if p.is_absolute() else (base / text).resolve()
             rel = resolved.relative_to(base).as_posix()
-            out.append(rel)
-        except Exception:
-            out.append(text.replace("\\", "/")[:200])
-    return list(dict.fromkeys(out))[:40]
+        except (ValueError, OSError) as exc:
+            raise CobuilderError(f"File path escapes the project workspace: {text}") from exc
+        out.append(rel)
+    unique = list(dict.fromkeys(out))
+    if len(unique) > 40:
+        raise CobuilderError(f"Too many files listed ({len(unique)}); maximum is 40 per log entry.")
+    return unique
 
 
 def summary(ledger: Ledger, limit: int = 30) -> dict[str, Any]:
@@ -150,12 +181,14 @@ def context(
         })
     from . import mentor
 
+    croot = code_root(ledger)
     return {
         "projectId": ledger.root.name,
         "name": proj_meta.get("name", ""),
         "aim": proj_meta.get("aim", ""),
         "scope": proj_meta.get("scope", ""),
-        "rootPath": str(ledger.root.resolve()),
+        "rootPath": str(croot),
+        "ledgerPath": str(ledger.root.resolve()),
         "team": shape.team(state),
         "currentGate": cur_gate,
         "currentStage": gates.stage(cur_gate, state) if cur_gate else "Complete",
@@ -191,10 +224,15 @@ def log_work(
     clean_title = title.strip()[:140]
     if not clean_title:
         raise CobuilderError("title is required.")
+    if sub == "note" and commit:
+        raise CobuilderError("kind='note' cannot be combined with commit=True.")
     who = actor or Actor.agent("external_ai")
-    _enforce_authority(ledger, sub, who)
+    _enforce_authority(ledger, sub, who, commit=commit)
 
-    norm_files = _normalize_files(ledger.root, files)
+    croot = code_root(ledger)
+    if commit and croot != ledger.root.resolve():
+        raise CobuilderError("Automatic commit is disabled for external --workspace repositories; commit in that repo yourself after reviewing.")
+    norm_files = _normalize_files(croot, files)
     clean_metrics = {str(k)[:60]: v for k, v in (metrics or {}).items() if isinstance(v, (int, float, str, bool))}
     ev = ledger.append(
         who,
@@ -208,7 +246,7 @@ def log_work(
     )
     commit_sha = None
     if commit:
-        commit_sha = workspace.commit(ledger.root, f"Co-Builder: {clean_title[:64]}")
+        commit_sha = workspace.commit(croot, f"Co-Builder: {clean_title[:64]}")
     if sub in ("deliverable", "completed"):
         from . import mentor
         mentor.schedule_for_event(ledger, ev["id"])
@@ -226,8 +264,7 @@ def _quoted(ledger: Ledger, key: str, said: str, because: str) -> dict[str, str]
     """Keeps a quote as the person's only when the project record holds those words; otherwise it says where it came from."""
     from . import agents
 
-    plain = agents._plain(said)
-    if plain and f" {plain} " in agents.persons_words(ledger):
+    if said and agents.matches_person_words(ledger, said):
         return {"person_said": said, "added_because": ""}
     if not said and not because:
         raise CobuilderError(f"{key}: give person_said (their words) or added_because (the engineering reason).")
@@ -375,8 +412,9 @@ def run_verify(
     _enforce_authority(ledger, "test_result", who)
     if not command or not all(isinstance(c, str) and c.strip() for c in command):
         raise CobuilderError("command must be a non-empty list of strings.")
+    croot = code_root(ledger)
     try:
-        workdir = proj_files.inside(ledger.root, cwd_rel) if cwd_rel.strip() else ledger.root.resolve()
+        workdir = proj_files.inside(croot, cwd_rel) if cwd_rel.strip() else croot
     except proj_files.FilesError as exc:
         raise CobuilderError(str(exc)) from exc
     if test_key.strip():
@@ -387,12 +425,13 @@ def run_verify(
     if not workdir.is_dir():
         raise CobuilderError("cwd_rel must point to a folder inside the project.")
     try:
-        before = evidence.digests(ledger.root, list(files or []))
+        norm_files = _normalize_files(croot, files)
+        before = evidence.digests(croot, norm_files)
     except (evidence.EvidenceError, OSError) as exc:
         raise CobuilderError(str(exc)) from exc
     if mistakes:
         try:
-            mistakes = [control.prepare(ledger.root, command, list(before), m) for m in mistakes]
+            mistakes = [control.prepare(croot, command, list(before), m) for m in mistakes]
         except (control.ControlError, evidence.EvidenceError, OSError, UnicodeDecodeError) as exc:
             raise CobuilderError(str(exc)) from exc
     versions = evidence.stamp(ledger)
@@ -427,9 +466,9 @@ def run_verify(
     elapsed = round(time.perf_counter() - t0, 2)
     if mistakes and ok:
         mistakes = list({(m["file"], m["old"], m["new"]): m for m in mistakes}.values())
-        about["control"] = control.catches(ledger.root, command, workdir.relative_to(ledger.root.resolve()).as_posix(), list(before), mistakes, max(5, min(600, int(timeout_s))), fails_with)
+        about["control"] = control.catches(croot, command, workdir.relative_to(croot).as_posix(), list(before), mistakes, max(5, min(600, int(timeout_s))), fails_with)
     tail = out[-1000:] if len(out) > 1000 else out
-    moved = evidence.changed_files(ledger.root, before)
+    moved = evidence.changed_files(croot, before)
     if evidence.stamp(ledger) != versions:
         moved.append("project files")
     ev = ledger.append(

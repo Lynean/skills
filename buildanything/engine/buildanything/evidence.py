@@ -107,13 +107,13 @@ def changed_files(root: Path, before: dict[str, str]) -> list[str]:
 
 def why_old(ledger: Ledger, event: dict[str, Any], nodes: set[str]) -> str | None:
     """Why this check no longer speaks for the project, or None if everything it and the test rely on is unchanged."""
-    from . import depgraph
+    from . import cobuilder, depgraph
 
     data = event["data"]
     then = data.get("versions")
     if then is None:
         return "that check didn't record which versions it ran on"
-    moved = changed_files(ledger.root, data.get("file_versions") or {})
+    moved = changed_files(cobuilder.code_root(ledger), data.get("file_versions") or {})
     now = groups(depgraph.build(ledger).fingerprints)
     wanted = {_group(n) for n in nodes if not n.startswith("requirement:")}
     wanted |= {g for g in then if g.startswith("block:") and g not in now}  # code that was deleted since

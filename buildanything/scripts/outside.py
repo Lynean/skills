@@ -16,6 +16,7 @@ Choose other models with BUILDANYTHING_TESTER / BUILDANYTHING_NITPICKER, for exa
 "codex:gpt-6.1-terra", or "claude:sonnet". BUILDANYTHING_KEEP_SESSIONS=1 keeps the experts' sessions. Exit codes: 0 done, 1 not covered or the expert failed, 2 not checked (tool missing).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -61,6 +62,22 @@ Look for real faults: concrete steps with concrete values that give a wrong resu
 the request. Follow the code for each. Give for each: the exact steps, what happens, what the request says, and the file
 and line. Rank by how much it would hurt the people using it. Leave out style and anything you could not trace in the
 code. At most 15. "No faults found" is an acceptable answer."""
+
+PANEL_PROPOSE = """You are one independent senior engineer on a blind design panel. REQUEST.md is what the person wants.
+Read only; change nothing. Propose ONE coherent architecture skeleton (no full code):
+1. Module/subsystem boundaries and exact data/interface contracts (types, units, formats).
+2. Top 5 concrete failure modes or hidden edge cases in this domain and how your skeleton prevents them.
+3. Key trade-offs and any open questions that must be settled before building.
+Be concrete and falsifiable; skip generic filler."""
+
+PANEL_CRITIQUE = """You are one independent senior engineer on a blind adversarial review panel. REQUEST.md is the goal;
+the other files in this flat folder are the current skeleton/plan or implementation (other repo files are intentionally
+omitted). Read only; change nothing; run nothing.
+Report ONLY concrete blocking faults or unaddressed failure modes (wrong math/units/contracts, data loss, race/desync,
+missing requirement, physical/safety limit). For each: state the exact failing case/input, what breaks, and the fix.
+Leave out style and speculation. At most 12, worst first. "No blocking faults found" is an acceptable answer."""
+
+DEFAULT_PANEL = [NITPICKER, TESTER]
 
 
 def ask(who, prompt, files, out):
@@ -194,11 +211,60 @@ def covered(args):
     return 1 if failing or missing else 0
 
 
+def panel(args):
+    experts = args.experts or list(dict.fromkeys([NITPICKER, TESTER]))
+    mode = "critique" if args.files else "propose"
+    prompt = PANEL_CRITIQUE if args.files else PANEL_PROPOSE
+    files = [args.request, *args.files]
+    out_path = Path(args.out)
+
+    def _run_one(idx_who):
+        idx, who = idx_who
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            part = Path(td) / f"panel_{idx}.md"
+            code = ask(who, prompt, files, part)
+            text = part.read_text(encoding="utf-8", errors="replace").strip() if part.is_file() else ""
+            return idx, who, code, text
+
+    with ThreadPoolExecutor(max_workers=max(1, len(experts))) as pool:
+        results = list(pool.map(_run_one, enumerate(experts, 1)))
+
+    lines = [
+        f"# Blind Expert Panel ({mode})",
+        "",
+        f"Panelists ran in parallel, blind to each other, on: {', '.join(Path(f).name for f in files)}.",
+        "The Director (main session + human) synthesizes one coherent decision — never average incompatible designs.",
+        "",
+    ]
+    ok_count = 0
+    missing_count = 0
+    for idx, who, code, text in sorted(results, key=lambda r: r[0]):
+        if code == 0:
+            ok_count += 1
+            status = "OK"
+            body = text or "_(empty response)_"
+        elif code == 2:
+            missing_count += 1
+            status = "NOT CHECKED (tool missing)"
+            body = f"_Skipped: CLI tool for `{who}` is not installed on PATH._"
+        else:
+            status = f"FAILED (exit {code})"
+            body = text or f"_Panelist `{who}` failed._"
+        lines.extend([f"## Panelist {idx}: `{who}` — {status}", "", body, ""])
+
+    out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    print(f"Panel ({mode}): {ok_count}/{len(experts)} answered in {out_path}")
+    if ok_count > 0:
+        return 0
+    return 2 if missing_count == len(experts) else 1
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("what", choices=["cases", "nitpick", "review", "covered"])
+    p.add_argument("what", choices=["cases", "nitpick", "review", "covered", "panel"])
     p.add_argument("--request"); p.add_argument("--files", nargs="+", default=[]); p.add_argument("--out")
     p.add_argument("--cases"); p.add_argument("--plan"); p.add_argument("--tests", nargs="+", default=[])
+    p.add_argument("--experts", nargs="+", default=[], help="Panelist specs for `panel` (e.g. codex:gpt-6.1-terra claude:sonnet)")
     argv = sys.argv[1:]
     command = argv[argv.index("--") + 1:] if "--" in argv else []
     args = p.parse_args(argv[:argv.index("--")] if "--" in argv else argv)
@@ -216,6 +282,9 @@ def main():
     if args.what == "cases":
         args.out = args.out or "CASES.md"
         return cases(args)
+    if args.what == "panel":
+        args.out = args.out or "PANEL.md"
+        return panel(args)
     if not args.files:
         p.error(f"{args.what} needs --files")
     args.out = args.out or ("NITPICK.md" if args.what == "nitpick" else "REVIEW.md")

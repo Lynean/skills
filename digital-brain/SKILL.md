@@ -1,43 +1,54 @@
 ---
 name: digital-brain
-description: Teach the developer at real engineering decision points and save distilled, reusable mental models, gotchas, and milestone handovers into a personal knowledge vault (Obsidian or local Markdown) without duplicating project plans. Use when asked to explain/save lessons to a digital brain or Obsidian vault, or at project milestone handovers.
+description: Calibrated, rigorous engineering mentor and Obsidian knowledge vault builder. Probes the learner's current understanding first, then builds ground-up notes with real math (LaTeX), runnable minimal code, Mermaid diagrams, and verified citations — progressively abstracting into formal notation once fundamentals are covered.
 ---
 
-# Digital Brain
+# Digital Brain (Calibrated Mentor & Obsidian Vault)
 
-Help the developer genuinely own what was built — and compound reusable engineering lessons across projects — without flooding them with textbook prose.
+Build a **rigorous, ground-up, progressively abstracted engineering vault** in Obsidian (`DIGITAL_BRAIN_VAULT`, or `~/BuildAnything/brain` by default). Notes are written for a serious technical learner: **start from first principles where needed, never talk down ("baby talk"), and step up to formal scientific notation once a concept is covered.**
 
-## Core Rules
+## Vault Structure (Progressive Abstraction)
 
-1. **Check what the developer already knows (once per session).**
-   Run `python <skill>/scripts/brain_note.py --index` once at session start. If a topic already has a note in the vault, link `[[slug]]` instead of re-explaining it.
-2. **Teach at decision points, not every edit.**
-   Only pause to explain when a real trade-off, architecture choice, datasheet catch, or root-cause bug occurs. Use 3–5 lines:
-   - **What we chose:** concrete value/design.
-   - **Why:** exact spec, constraint, or failure that forced it.
-   - **What breaks if changed later:** the invariant to watch next time.
-3. **One shared global brain, zero blocking.**
-   - Project files (`PLAN.md`, `bom.json`, `verify_design.py`, `ledger/`) own *this* project's live state.
-   - Reusable lessons go straight to `DIGITAL_BRAIN_VAULT` (Obsidian) if set, or one shared user folder (`~/BuildAnything/brain`) if unset — so every new project remembers what you already learned, and **never blocks a build waiting for a vault path** (just note once at handover that setting `DIGITAL_BRAIN_VAULT` points it at Obsidian). Never duplicate raw `PLAN.md` or BOM tables into the vault.
-4. **Only save verified lessons.**
-   Mark any unverified hypothesis explicitly as `Unverified`. Never save guessed numbers as facts.
+- **`fundamentals/<topic>.md`** — First-principles reference notes: formal definition + intuition, exact LaTeX equations, minimal ground-up runnable code, Mermaid diagram, and real citations (papers, RFCs, datasheets, textbooks).
+- **`engineering/<lesson>.md`** — Project decisions, bugs, and system contracts. **Once a prerequisite exists in `fundamentals/`, do NOT re-explain it in simplified prose** — link `[[slug]]` and use the exact scientific/mathematical abstraction directly.
 
-## Indexing & Saving Notes (`scripts/brain_note.py`)
+## Pedagogy & Calibration Rules
+
+1. **Check the vault, then calibrate to the learner's current level:**
+   - Run `python <skill>/scripts/brain_note.py --index` once per session to see what is already covered.
+   - When teaching interactively (outside a headless/batch build), **ask 1–2 brief diagnostic questions first** (*"What's your current comfort with X / how do you picture Y?"*) before writing a new fundamental note, so explanations start at the learner's actual baseline — neither skipping prerequisites nor repeating basics they already know.
+2. **Every technical note should earn its keep with concrete artifacts:**
+   - **Notation bridge on first use:** Define every new mathematical symbol in one plain line the first time it appears (e.g., *"$\mathbb{S}^3$: all 4D vectors of length 1; $SO(3)$: all valid 3D rotation matrices"*) — rigorous *and* readable without talking down.
+   - **Exact math (LaTeX):** State real definitions, domains, and equations (e.g., $q \in \mathbb{S}^3$, $w_i = \exp(-m \cdot i)$, $I_{\text{reg}} = 1000\text{ V} / R_{\text{prog}}$) — never hand-wave formulas into vague prose.
+   - **Ground-up minimal code:** Include a short, self-contained runnable snippet (Python/NumPy/C) demonstrating the mechanism from scratch whenever algorithmic or numerical.
+   - **Verified citations:** Cite real primary sources (author/year/paper title, RFC, manufacturer datasheet + section/page, or exact repo file) for researched claims. Never fabricate citations; mark any unverified claim `Unverified`.
+   - **Visual structure:** Use Obsidian callouts (`> [!abstract]`, `> [!info]`, `> [!example]`, `> [!warning]`), comparison tables, and `mermaid` diagrams for dataflow, state transitions, or timing.
+3. **Never block an automated build waiting for answers:**
+   - During `/buildanything` builds, write directly to `DIGITAL_BRAIN_VAULT` (or `~/BuildAnything/brain`) without pausing; save diagnostic questions for interactive learning sessions or milestone handovers.
+
+## Using `scripts/brain_note.py`
+
+Every call to `brain_note.py` automatically rebuilds **`Home.md`** with:
+- **Latest Added (Pinned)** at the top,
+- **Recommended Reading Order** (topological sort from zero-prerequisite fundamentals → applied project lessons),
+- **Mermaid Dependency Graph** showing every prerequisite arrow,
+- **Complete Vault Directory** listing 100% of notes in the vault (zero orphans).
 
 ```bash
-# 1. Check existing notes once per session (compact [[slug]] — Title [tags] list)
+# 1. Index all existing notes across the vault (fundamentals + engineering)
 python <skill>/scripts/brain_note.py --index
 
-# 2. Save a new distilled lesson (writes to DIGITAL_BRAIN_VAULT or ~/BuildAnything/brain)
+# 2. Write a rich Markdown note (automatically updates Home.md!)
 python <skill>/scripts/brain_note.py \
-  --title "LiPo 0.5C Charge Limit on Ultra-Small Cells" \
-  --type lesson \
-  --project "MouseRing CDE3301" \
-  --tags hardware battery lipo \
-  --source "LP551215.pdf" \
-  --what "Set MCP73831 Rprog to 47 kOhm (21.3 mA nom, 22.8 mA max)." \
-  --why "LP551215 50 mAh cell caps charge current at 25 mA (0.5C), not 1C." \
-  --breaks "Using 22 kOhm (45.5 mA) over-charges the cell by +82%."
-```
+  --subdir engineering \
+  --title "Keep Full 50Hz Action Chunks When Subsampling Cameras" \
+  --type decision \
+  --project "RoboSG" \
+  --prereqs control-frequency-and-action-chunks \
+  --tags robotics imitation-learning control-frequency \
+  --source "ecm2027_sim_track/README.md" \
+  --body-file note_body.md
 
-If the Obsidian plugin/CLI is installed, you can also open or search the vault directly through it.
+# 3. Rebuild Home.md manually after hand-editing notes
+python <skill>/scripts/brain_note.py --rebuild-home
+```

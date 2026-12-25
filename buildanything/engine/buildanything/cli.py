@@ -64,6 +64,11 @@ def _parser() -> argparse.ArgumentParser:
     p_create.add_argument("--builder-mode", choices=["hybrid", "external_ai", "internal_agents"], default=None, help="Builder mode (hybrid, external_ai, internal_agents).")
     p_create.add_argument("--workspace", default=None, help="Optional existing external code directory (ledger stays in data-dir).")
 
+    # set-workspace
+    p_setws = sub.add_parser("set-workspace", help="Attach or update an existing external code repository on an existing project.")
+    p_setws.add_argument("project_id")
+    p_setws.add_argument("workspace", help="Path to the existing external code directory.")
+
     # status
     p_status = sub.add_parser("status", help="Show compact project status snapshot.")
     p_status.add_argument("project_id")
@@ -232,6 +237,8 @@ def _main(argv: list[str] | None = None) -> int:
                     workspace_path=args.workspace,
                 )
             )
+        elif args.cmd == "set-workspace":
+            _print(eng.set_workspace(args.project_id, args.workspace, actor="cli"))
         elif args.cmd == "status":
             _print(eng.status_snapshot(args.project_id))
         elif args.cmd == "confirm":

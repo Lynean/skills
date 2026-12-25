@@ -77,7 +77,9 @@ Report ONLY concrete blocking faults or unaddressed failure modes (wrong math/un
 missing requirement, physical/safety limit). For each: state the exact failing case/input, what breaks, and the fix.
 Leave out style and speculation. At most 12, worst first. "No blocking faults found" is an acceptable answer."""
 
-DEFAULT_PANEL = [NITPICKER, TESTER]
+DEFAULT_PANEL = [
+    x.strip() for x in os.environ.get("BUILDANYTHING_PANEL", "codex:gpt-6.1-sol,claude:opus").split(",") if x.strip()
+]
 
 
 def ask(who, prompt, files, out):
@@ -212,7 +214,7 @@ def covered(args):
 
 
 def panel(args):
-    experts = args.experts or list(dict.fromkeys([NITPICKER, TESTER]))
+    experts = args.experts or list(dict.fromkeys(DEFAULT_PANEL))
     mode = "critique" if args.files else "propose"
     prompt = PANEL_CRITIQUE if args.files else PANEL_PROPOSE
     files = [args.request, *args.files]
@@ -264,7 +266,7 @@ def main():
     p.add_argument("what", choices=["cases", "nitpick", "review", "covered", "panel"])
     p.add_argument("--request"); p.add_argument("--files", nargs="+", default=[]); p.add_argument("--out")
     p.add_argument("--cases"); p.add_argument("--plan"); p.add_argument("--tests", nargs="+", default=[])
-    p.add_argument("--experts", nargs="+", default=[], help="Panelist specs for `panel` (e.g. codex:gpt-6.1-terra claude:sonnet)")
+    p.add_argument("--experts", nargs="+", default=[], help="Panelist specs for `panel` (default: codex:gpt-6.1-sol claude:opus)")
     argv = sys.argv[1:]
     command = argv[argv.index("--") + 1:] if "--" in argv else []
     args = p.parse_args(argv[:argv.index("--")] if "--" in argv else argv)

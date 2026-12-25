@@ -33,16 +33,25 @@ Allowed **only** when ALL of the following hold:
 ### Tier 2 — Full Forensics Loop (Required Otherwise)
 Required whenever the root cause isn't obvious from the traceback, the fix touches **>1 file** / an interface / a test, adds a fallback/guard, **Attempt #1 failed** (Attempt #2+ circuit-breaker), or the error is remote/hardware-only:
 1. **Reproduce on a safe surface:** Capture exact failing inputs, measurements, logs, or oscilloscope/logic traces. Record the failing command or bench setup.
-   - **If not reproducible locally (remote/Colab/hardware-only):** Do **not** silently rewrite behavior. Add diagnostic logging only, or stop at the evidence boundary, label the cause **unproven**, and ask the user for the authorized remote rerun/measurement.
+   - **Authorized remote runners (e.g., Colab / cloud GPU):** If the user already authorized remote runs, treat that remote runner as a valid reproduction surface within the run budget — don't stop to re-ask permission on every failure.
+   - **If not reproducible on any authorized surface (hardware-only / unavailable):** Do **not** silently rewrite behavior. Add diagnostic logging only, or stop at the evidence boundary, label the cause **unproven**, and ask the user for the authorized remote rerun/measurement.
 2. **List 2–3 competing hypotheses:** Do not anchor on the first guess.
 3. **Eliminate by measurement:** Instrument or probe to rule hypotheses out until one surviving mechanism is proven.
 4. **Apply the smallest root-cause fix:** Fix the first wrong decision, not the symptom. Never revert failed attempts with `git checkout` or `git reset` (which can wipe uncommitted user work) — undo only your own failed hunks.
 5. **Prove `fail → pass` + no regressions:** Re-run the exact original reproduction AND the existing test suite.
 6. **Encode permanently:** Add a unit test, HAL mock test, or checker rule (`verify_design.py`, `pcb_check.py`, `fw_check.py`) that fails if this bug ever returns (and run `engine.py mistakes` + blind review for non-trivial fixes).
 
+### Bounded Remote Provisioning & Cleanup
+When provisioning or running remote GPUs/VMs (e.g., Colab L4/T4, cloud runners):
+- Put a **hard timeout** on every provision/exec command and cap retries at **max 2 failures**.
+- Before retrying or spawning a replacement session, **list existing sessions** and reuse or stop orphaned ones (prevents runaway GPU billing and stuck tasks).
+- After 2 provisioning failures, **stop and report the infra blocker** with captured diagnostics instead of looping; continue local work meanwhile.
+
 ### Optional Mechanical Guard (`scripts/error_guard.py`)
-To enforce the Attempt #2+ circuit-breaker and anti-masking guard mechanically (beyond markdown), wire `python <skill>/scripts/error_guard.py` into your host's hooks:
-- `UserPromptSubmit` → `python <skill>/scripts/error_guard.py prompt` (detects pasted tracebacks and opens an incident)
-- `PreToolUse` (Edit/Write) → `python <skill>/scripts/error_guard.py pre-edit` (blocks Attempt #2+, >1-file edits, or `.get()`/`try` masking on an undiagnosed incident with exit code `2`)
-- `PostToolUse` (Bash/run) → `python <skill>/scripts/error_guard.py post-run` (records observed failure or clears the incident on verified pass)
+To enforce the Attempt #2+ circuit-breaker, anti-masking guard, and 3-cycle no-progress tuning breaker mechanically (beyond markdown), wire `python <skill>/scripts/error_guard.py` into your host's hooks:
+- `UserPromptSubmit` → `python <skill>/scripts/error_guard.py prompt` (detects pasted tracebacks/failures and opens an incident)
+- `PreToolUse` (Edit/Write) → `python <skill>/scripts/error_guard.py pre-edit` (blocks Attempt #2+, >1-file edits, `.get()`/`try`/`None` masking, or ≥3 non-improving tuning cycles on one file with exit code `2`)
+- `PostToolUse` (Bash/run) → `python <skill>/scripts/error_guard.py post-run --hook-event PostToolUse` (clears incident ONLY when the recorded repro command or a real test runner passes)
+- `PostToolUseFailure` (Bash/run, required on Claude Code) → `python <skill>/scripts/error_guard.py post-run --hook-event PostToolUseFailure` (records observed failure and advances attempt count)
+- Record tuning evals: `python <skill>/scripts/error_guard.py record-eval --file <path> --metric <float> [--verdict pass|fail] [--sweep]`
 - Unlock Tier-2 edits after diagnosis: `python <skill>/scripts/error_guard.py diagnose --root-cause "..." --hypotheses "..."`

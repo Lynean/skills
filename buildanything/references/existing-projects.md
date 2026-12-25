@@ -12,6 +12,7 @@ The engine is packaged with the skill and runs on plain Python 3.11+. On a compu
 
 ```text
 python <skill>/scripts/engine.py create --name "Desk lamp" --aim "Toggle a USB lamp with two claps" --gate-profile advisory --builder-mode external_ai [--workspace /path/to/existing/repo]
+python <skill>/scripts/engine.py set-workspace <id> /path/to/existing/repo
 python <skill>/scripts/engine.py cobuilder <id> context
 python <skill>/scripts/engine.py cobuilder <id> plan --params <json>
 python <skill>/scripts/engine.py confirm <id> --ids <id,id>

@@ -175,6 +175,28 @@ class BuildAnythingEngine:
                 )
         return found
 
+    def _validate_workspace(self, workspace_path: str) -> str:
+        ws = Path(str(workspace_path)).expanduser().resolve()
+        if not ws.is_dir():
+            raise EngineError(f"--workspace directory does not exist: {workspace_path}")
+        home = Path.home().resolve()
+        data_root = self.root.resolve()
+        if ws == ws.parent:
+            raise EngineError(f"--workspace cannot be a filesystem root: {ws}")
+        if ws == home:
+            raise EngineError(f"--workspace cannot be your home directory: {ws}")
+        if ws == data_root or data_root in ws.parents or ws in data_root.parents:
+            raise EngineError(f"--workspace ({ws}) must not overlap with projects data_dir ({data_root}).")
+        return str(ws)
+
+    def set_workspace(self, project_id: str, workspace_path: str, actor: str | None = None) -> dict[str, Any]:
+        """Attach or update an external code workspace on an existing project ledger."""
+        led = self.ledger(project_id)
+        resolved_ws = self._validate_workspace(workspace_path)
+        who = _actor(actor)
+        led.append(who, "project.workspace_set", workspace=resolved_ws)
+        return {"ok": True, "projectId": project_id, "workspace": resolved_ws, "ledgerPath": str(led.root.resolve())}
+
     def create_project(
         self,
         name: str,
@@ -192,18 +214,7 @@ class BuildAnythingEngine:
             raise EngineError("A project needs a name.")
         resolved_ws: str | None = None
         if workspace_path is not None and str(workspace_path).strip():
-            ws = Path(str(workspace_path)).expanduser().resolve()
-            if not ws.is_dir():
-                raise EngineError(f"--workspace directory does not exist: {workspace_path}")
-            home = Path.home().resolve()
-            data_root = self.root.resolve()
-            if ws == ws.parent:
-                raise EngineError(f"--workspace cannot be a filesystem root: {ws}")
-            if ws == home:
-                raise EngineError(f"--workspace cannot be your home directory: {ws}")
-            if ws == data_root or data_root in ws.parents or ws in data_root.parents:
-                raise EngineError(f"--workspace ({ws}) must not overlap with projects data_dir ({data_root}).")
-            resolved_ws = str(ws)
+            resolved_ws = self._validate_workspace(workspace_path)
         slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60] or "project"
         project_id = f"{slug}-{uuid.uuid4().hex[:6]}"
         path = self.root / project_id

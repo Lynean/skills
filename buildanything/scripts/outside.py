@@ -68,7 +68,7 @@ Read only; change nothing. Propose ONE coherent architecture skeleton (no full c
 1. Module/subsystem boundaries and exact data/interface contracts (types, units, formats).
 2. Top 5 concrete failure modes or hidden edge cases in this domain and how your skeleton prevents them.
 3. Key trade-offs and any open questions that must be settled before building.
-Be concrete and falsifiable; skip generic filler."""
+Be concrete and falsifiable; skip generic filler. Do not name your model or vendor."""
 
 PANEL_CRITIQUE = """You are one independent senior engineer on a blind adversarial review panel. REQUEST.md is the goal;
 the other files in this flat folder are the current skeleton/plan or implementation (other repo files are intentionally
@@ -76,6 +76,13 @@ omitted). Read only; change nothing; run nothing.
 Report ONLY concrete blocking faults or unaddressed failure modes (wrong math/units/contracts, data loss, race/desync,
 missing requirement, physical/safety limit). For each: state the exact failing case/input, what breaks, and the fix.
 Leave out style and speculation. At most 12, worst first. "No blocking faults found" is an acceptable answer."""
+
+PANEL_REDTEAM = """You are one independent senior engineer on Round 2 of a blind design panel. REQUEST.md is the goal;
+PEER_PROPOSAL.md is an anonymized architecture proposed by another engineer in Round 1. Read only; change nothing; run nothing.
+Red-team PEER_PROPOSAL.md against REQUEST.md. Do NOT cheerlead or summarize it.
+Report ONLY concrete blocking faults, broken assumptions, hidden edge cases, wrong math/units/contracts, or missing
+requirements. For each: state the exact failing case/input, what breaks, and the concrete fix (or better alternative).
+At most 10, worst first. "No blocking faults found" is an acceptable answer."""
 
 DEFAULT_PANEL = [
     x.strip() for x in os.environ.get("BUILDANYTHING_PANEL", "codex:gpt-6.1-sol,claude:opus").split(",") if x.strip()
@@ -215,7 +222,11 @@ def covered(args):
 
 def panel(args):
     experts = args.experts or list(dict.fromkeys(DEFAULT_PANEL))
+    rounds = int(getattr(args, "rounds", 1) or 1)
     mode = "critique" if args.files else "propose"
+    if rounds == 2 and mode != "propose":
+        print("--rounds 2 applies only to propose mode (omit --files).", file=sys.stderr)
+        return 1
     prompt = PANEL_CRITIQUE if args.files else PANEL_PROPOSE
     files = [args.request, *args.files]
     out_path = Path(args.out)
@@ -229,22 +240,27 @@ def panel(args):
             return idx, who, code, text
 
     with ThreadPoolExecutor(max_workers=max(1, len(experts))) as pool:
-        results = list(pool.map(_run_one, enumerate(experts, 1)))
+        results = sorted(pool.map(_run_one, enumerate(experts, 1)), key=lambda r: r[0])
 
     lines = [
-        f"# Blind Expert Panel ({mode})",
+        f"# Blind Expert Panel ({mode}" + (", 2 rounds" if rounds == 2 else "") + ")",
         "",
         f"Panelists ran in parallel, blind to each other, on: {', '.join(Path(f).name for f in files)}.",
         "The Director (main session + human) synthesizes one coherent decision — never average incompatible designs.",
         "",
     ]
+    if rounds == 2:
+        lines.extend(["## Round 1: Blind Proposals", ""])
     ok_count = 0
     missing_count = 0
-    for idx, who, code, text in sorted(results, key=lambda r: r[0]):
+    ok_r1: list[tuple[int, str, str]] = []
+    for idx, who, code, text in results:
         if code == 0:
             ok_count += 1
             status = "OK"
             body = text or "_(empty response)_"
+            if text:
+                ok_r1.append((idx, who, text))
         elif code == 2:
             missing_count += 1
             status = "NOT CHECKED (tool missing)"
@@ -252,10 +268,53 @@ def panel(args):
         else:
             status = f"FAILED (exit {code})"
             body = text or f"_Panelist `{who}` failed._"
-        lines.extend([f"## Panelist {idx}: `{who}` — {status}", "", body, ""])
+        heading = f"### Panelist {idx}: `{who}` — {status}" if rounds == 2 else f"## Panelist {idx}: `{who}` — {status}"
+        lines.extend([heading, "", body, ""])
+
+    r2_ok = 0
+    if rounds == 2:
+        lines.extend(["## Round 2: Cross-Red-Team", ""])
+        if len(ok_r1) < 2:
+            lines.extend(["_Round 2 skipped: fewer than 2 Round-1 proposals succeeded._", ""])
+        else:
+            def _run_r2(pos: int):
+                idx, who, _ = ok_r1[pos]
+                peer_idx, peer_who, peer_text = ok_r1[(pos + 1) % len(ok_r1)]
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                    peer_file = Path(td) / "PEER_PROPOSAL.md"
+                    peer_file.write_text(peer_text + "\n", encoding="utf-8")
+                    part = Path(td) / f"redteam_{idx}.md"
+                    code = ask(who, PANEL_REDTEAM, [args.request, str(peer_file)], part)
+                    text = part.read_text(encoding="utf-8", errors="replace").strip() if part.is_file() else ""
+                    return idx, who, peer_idx, peer_who, code, text
+
+            with ThreadPoolExecutor(max_workers=len(ok_r1)) as pool:
+                r2_results = sorted(pool.map(_run_r2, range(len(ok_r1))), key=lambda r: r[0])
+            for idx, who, peer_idx, peer_who, code, text in r2_results:
+                if code == 0:
+                    r2_ok += 1
+                    status = "OK"
+                    body = text or "_(empty response)_"
+                elif code == 2:
+                    status = "NOT CHECKED (tool missing)"
+                    body = f"_Skipped: CLI tool for `{who}` is not installed on PATH._"
+                else:
+                    status = f"FAILED (exit {code})"
+                    body = text or f"_Panelist `{who}` failed._"
+                lines.extend([
+                    f"### Panelist {idx} (`{who}`) red-teaming Panelist {peer_idx} (`{peer_who}`) — {status}",
+                    "",
+                    body,
+                    "",
+                ])
 
     out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
-    print(f"Panel ({mode}): {ok_count}/{len(experts)} answered in {out_path}")
+    if rounds == 2:
+        print(f"Panel ({mode}, 2 rounds): R1 {ok_count}/{len(experts)}, R2 {r2_ok}/{len(ok_r1) if len(ok_r1) >= 2 else 0} answered in {out_path}")
+        if len(ok_r1) >= 2 and r2_ok == 0:
+            return 1
+    else:
+        print(f"Panel ({mode}): {ok_count}/{len(experts)} answered in {out_path}")
     if ok_count > 0:
         return 0
     return 2 if missing_count == len(experts) else 1
@@ -267,6 +326,7 @@ def main():
     p.add_argument("--request"); p.add_argument("--files", nargs="+", default=[]); p.add_argument("--out")
     p.add_argument("--cases"); p.add_argument("--plan"); p.add_argument("--tests", nargs="+", default=[])
     p.add_argument("--experts", nargs="+", default=[], help="Panelist specs for `panel` (default: codex:gpt-6.1-sol claude:opus)")
+    p.add_argument("--rounds", type=int, choices=[1, 2], default=1, help="Panel rounds: 1 (default) or 2 (propose -> blind cross-red-team for major architectural forks)")
     argv = sys.argv[1:]
     command = argv[argv.index("--") + 1:] if "--" in argv else []
     args = p.parse_args(argv[:argv.index("--")] if "--" in argv else argv)

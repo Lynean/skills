@@ -26,8 +26,92 @@ import sys
 import tempfile
 from pathlib import Path
 
-TESTER = os.environ.get("BUILDANYTHING_TESTER", "agy:gemini-4-hydrogen-high")
-NITPICKER = os.environ.get("BUILDANYTHING_NITPICKER", "codex:gpt-6.1-terra")
+FALLBACK_MODELS = {
+    "tester": "agy:gemini-4-hydrogen-high",
+    "nitpicker": "codex:gpt-6.1-terra",
+    "reviewer": "codex:gpt-6.1-sol",
+    "panel": ["codex:gpt-6.1-sol", "claude:opus"],
+    "builder_cheap": {"agy": "flash", "claude": "haiku", "codex": "gpt-6-luna"},
+}
+SKILL_MODELS_PATH = Path(__file__).resolve().parents[1] / "models.json"
+USER_MODELS_PATH = Path.home() / ".buildanything" / "models.json"
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _validate_models_patch(raw: object, source: Path) -> dict:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{source}: expected a JSON object.")
+    allowed = set(FALLBACK_MODELS)
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise ConfigError(f"{source}: unknown key(s): {', '.join(unknown)}.")
+    out: dict = {}
+    for key in ("tester", "nitpicker", "reviewer"):
+        if key in raw:
+            val = raw[key]
+            if not isinstance(val, str) or not val.strip():
+                raise ConfigError(f"{source}: '{key}' must be a non-empty string.")
+            out[key] = val.strip()
+    if "panel" in raw:
+        val = raw["panel"]
+        if not isinstance(val, list) or not val or not all(isinstance(x, str) and x.strip() for x in val):
+            raise ConfigError(f"{source}: 'panel' must be a non-empty list of strings.")
+        out["panel"] = [x.strip() for x in val]
+    if "builder_cheap" in raw:
+        val = raw["builder_cheap"]
+        if not isinstance(val, dict) or not val or not all(isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in val.items()):
+            raise ConfigError(f"{source}: 'builder_cheap' must be a non-empty object mapping host -> model string.")
+        out["builder_cheap"] = {k.strip(): v.strip() for k, v in val.items()}
+    return out
+
+
+def load_models(skill_path: Path | None = None, user_path: Path | None = None) -> dict:
+    """Resolve model macros: fallback < skill models.json < ~/.buildanything/models.json < env vars."""
+    cfg = {
+        **FALLBACK_MODELS,
+        "panel": list(FALLBACK_MODELS["panel"]),
+        "builder_cheap": dict(FALLBACK_MODELS["builder_cheap"]),
+    }
+    for path in (skill_path or SKILL_MODELS_PATH, user_path or USER_MODELS_PATH):
+        if path and path.is_file():
+            try:
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ConfigError(f"Failed to read {path}: {exc}") from exc
+            patch = _validate_models_patch(parsed, path)
+            if "builder_cheap" in patch:
+                cfg["builder_cheap"] = {**cfg["builder_cheap"], **patch.pop("builder_cheap")}
+            cfg.update(patch)
+    for env_key, cfg_key in (
+        ("BUILDANYTHING_TESTER", "tester"),
+        ("BUILDANYTHING_NITPICKER", "nitpicker"),
+        ("BUILDANYTHING_REVIEWER", "reviewer"),
+    ):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            cfg[cfg_key] = val
+    # Backward compatibility: BUILDANYTHING_NITPICKER also overrides reviewer unless BUILDANYTHING_REVIEWER is set
+    if os.environ.get("BUILDANYTHING_NITPICKER", "").strip() and not os.environ.get("BUILDANYTHING_REVIEWER", "").strip():
+        cfg["reviewer"] = cfg["nitpicker"]
+    env_panel = os.environ.get("BUILDANYTHING_PANEL", "").strip()
+    if env_panel:
+        items = [x.strip() for x in env_panel.split(",") if x.strip()]
+        if items:
+            cfg["panel"] = items
+    return cfg
+
+
+try:
+    _INIT_MODELS = load_models()
+except ConfigError:
+    _INIT_MODELS = dict(FALLBACK_MODELS)
+TESTER = _INIT_MODELS["tester"]
+NITPICKER = _INIT_MODELS["nitpicker"]
+REVIEWER = _INIT_MODELS["reviewer"]
+DEFAULT_PANEL = list(_INIT_MODELS["panel"])
 
 CASES = """You are an expert software tester. You make a living from finding the situations that the people who built
 something never thought of. REQUEST.md asks for something that has not been built yet. You see only the request, so think
@@ -84,9 +168,7 @@ Report ONLY concrete blocking faults, broken assumptions, hidden edge cases, wro
 requirements. For each: state the exact failing case/input, what breaks, and the concrete fix (or better alternative).
 At most 10, worst first. "No blocking faults found" is an acceptable answer."""
 
-DEFAULT_PANEL = [
-    x.strip() for x in os.environ.get("BUILDANYTHING_PANEL", "codex:gpt-6.1-sol,claude:opus").split(",") if x.strip()
-]
+# Default panel loaded from models.json (see load_models())
 
 
 def ask(who, prompt, files, out):
@@ -175,7 +257,8 @@ def forget(tool, session):
 
 def cases(args):
     raw = Path(args.out).with_name(Path(args.out).name + ".raw.json")
-    code = ask(TESTER, CASES, [args.request], raw)
+    who = args.experts[0] if getattr(args, "experts", None) else TESTER
+    code = ask(who, CASES, [args.request], raw)
     if code:
         return code
     text = raw.read_text(encoding="utf-8")
@@ -322,16 +405,24 @@ def panel(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("what", choices=["cases", "nitpick", "review", "covered", "panel"])
+    p.add_argument("what", choices=["cases", "nitpick", "review", "covered", "panel", "models"])
     p.add_argument("--request"); p.add_argument("--files", nargs="+", default=[]); p.add_argument("--out")
     p.add_argument("--cases"); p.add_argument("--plan"); p.add_argument("--tests", nargs="+", default=[])
-    p.add_argument("--experts", nargs="+", default=[], help="Panelist specs for `panel` (default: codex:gpt-6.1-sol claude:opus)")
+    p.add_argument("--experts", nargs="+", default=[], help="Panelist specs for `panel` (default from models.json)")
     p.add_argument("--rounds", type=int, choices=[1, 2], default=1, help="Panel rounds: 1 (default) or 2 (propose -> blind cross-red-team for major architectural forks)")
     argv = sys.argv[1:]
     command = argv[argv.index("--") + 1:] if "--" in argv else []
     args = p.parse_args(argv[:argv.index("--")] if "--" in argv else argv)
     args.command = command
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        cfg = load_models()
+    except ConfigError as exc:
+        print(f"Model config error: {exc}", file=sys.stderr)
+        return 1
+    if args.what == "models":
+        print(json.dumps(cfg, indent=2))
+        return 0
     if args.what == "covered":
         if not args.cases or not args.tests:
             p.error("covered needs --cases and --tests")
@@ -351,7 +442,8 @@ def main():
         p.error(f"{args.what} needs --files")
     args.out = args.out or ("NITPICK.md" if args.what == "nitpick" else "REVIEW.md")
     prompt = NITPICK if args.what == "nitpick" else REVIEW
-    code = ask(NITPICKER, prompt, [args.request, *args.files], args.out)
+    who = (args.experts[0] if args.experts else (cfg["nitpicker"] if args.what == "nitpick" else cfg["reviewer"]))
+    code = ask(who, prompt, [args.request, *args.files], args.out)
     if not code:
         print(f"Answer in {args.out}")
     return code

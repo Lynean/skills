@@ -1,0 +1,14 @@
+{
+  "tester": "agy:gemini-4-hydrogen-high",
+  "nitpicker": "codex:gpt-6.1-terra",
+  "reviewer": "codex:gpt-6.1-sol",
+  "panel": [
+    "codex:gpt-6.1-sol",
+    "claude:opus"
+  ],
+  "builder_cheap": {
+    "agy": "flash",
+    "claude": "haiku",
+    "codex": "gpt-6-luna"
+  }
+}

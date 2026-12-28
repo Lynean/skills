@@ -168,10 +168,15 @@ Report ONLY concrete blocking faults, broken assumptions, hidden edge cases, wro
 requirements. For each: state the exact failing case/input, what breaks, and the concrete fix (or better alternative).
 At most 10, worst first. "No blocking faults found" is an acceptable answer."""
 
+PANEL_WEB_NOTE = (
+    "\nYou may use web search/fetch independently to verify external specs, datasheets, APIs, "
+    "library versions, or current practices. Cite exact URLs/sources for any external numbers or claims; never fabricate citations."
+)
+
 # Default panel loaded from models.json (see load_models())
 
 
-def ask(who, prompt, files, out):
+def ask(who, prompt, files, out, *, web: bool = False):
     tool, _, model = who.partition(":")
     if not shutil.which(tool):
         brief = Path(out).with_suffix(".brief.txt")
@@ -181,7 +186,7 @@ def ask(who, prompt, files, out):
         return 2
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         staged = Path(tmp) / "__answer__.txt"
-        used_names: set[str] = set()
+        used_names: set[str] = {"__answer__.txt"}
         for idx, f in enumerate(files):
             src = Path(f)
             if idx == 0:
@@ -198,9 +203,12 @@ def ask(who, prompt, files, out):
             used_names.add(dst_name)
             shutil.copy2(src, Path(tmp) / dst_name)
         if tool == "codex":
-            cmd = [tool, "exec", "--json", "-m", model, "-s", "read-only", "--skip-git-repo-check", "-C", tmp, "-o", str(staged), prompt]
+            cmd = [tool, *(["--search"] if web else []), "exec", "--json", "-m", model, "-s", "read-only", "--skip-git-repo-check", "-C", tmp, "-o", str(staged), prompt]
         elif tool == "claude":
-            cmd = [tool, "-p", prompt, "--permission-mode", "plan", "--output-format", "json", "--tools", "Read,Glob,Grep"]
+            tools_arg = "Read,Glob,Grep,WebSearch,WebFetch" if web else "Read,Glob,Grep"
+            cmd = [tool, "-p", prompt, "--permission-mode", "plan", "--output-format", "json", "--tools", tools_arg]
+            if web:
+                cmd.extend(["--allowedTools", tools_arg])
             if model:
                 cmd.extend(["--model", model])
             if os.environ.get("BUILDANYTHING_KEEP_SESSIONS") != "1":
@@ -306,11 +314,13 @@ def covered(args):
 def panel(args):
     experts = args.experts or list(dict.fromkeys(DEFAULT_PANEL))
     rounds = int(getattr(args, "rounds", 1) or 1)
+    web = bool(getattr(args, "web", True))
     mode = "critique" if args.files else "propose"
     if rounds == 2 and mode != "propose":
         print("--rounds 2 applies only to propose mode (omit --files).", file=sys.stderr)
         return 1
-    prompt = PANEL_CRITIQUE if args.files else PANEL_PROPOSE
+    prompt = (PANEL_CRITIQUE if args.files else PANEL_PROPOSE) + (PANEL_WEB_NOTE if web else "")
+    redteam_prompt = PANEL_REDTEAM + (PANEL_WEB_NOTE if web else "")
     files = [args.request, *args.files]
     out_path = Path(args.out)
 
@@ -318,7 +328,7 @@ def panel(args):
         idx, who = idx_who
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             part = Path(td) / f"panel_{idx}.md"
-            code = ask(who, prompt, files, part)
+            code = ask(who, prompt, files, part, web=web)
             text = part.read_text(encoding="utf-8", errors="replace").strip() if part.is_file() else ""
             return idx, who, code, text
 
@@ -367,7 +377,7 @@ def panel(args):
                     peer_file = Path(td) / "PEER_PROPOSAL.md"
                     peer_file.write_text(peer_text + "\n", encoding="utf-8")
                     part = Path(td) / f"redteam_{idx}.md"
-                    code = ask(who, PANEL_REDTEAM, [args.request, str(peer_file)], part)
+                    code = ask(who, redteam_prompt, [args.request, str(peer_file)], part, web=web)
                     text = part.read_text(encoding="utf-8", errors="replace").strip() if part.is_file() else ""
                     return idx, who, peer_idx, peer_who, code, text
 
@@ -410,6 +420,7 @@ def main():
     p.add_argument("--cases"); p.add_argument("--plan"); p.add_argument("--tests", nargs="+", default=[])
     p.add_argument("--experts", nargs="+", default=[], help="Panelist specs for `panel` (default from models.json)")
     p.add_argument("--rounds", type=int, choices=[1, 2], default=1, help="Panel rounds: 1 (default) or 2 (propose -> blind cross-red-team for major architectural forks)")
+    p.add_argument("--no-web", action="store_true", help="Disable live web search/fetch for `panel` experts (enabled by default for `panel`).")
     argv = sys.argv[1:]
     command = argv[argv.index("--") + 1:] if "--" in argv else []
     args = p.parse_args(argv[:argv.index("--")] if "--" in argv else argv)
@@ -437,6 +448,7 @@ def main():
         return cases(args)
     if args.what == "panel":
         args.out = args.out or "PANEL.md"
+        args.web = not args.no_web
         return panel(args)
     if not args.files:
         p.error(f"{args.what} needs --files")

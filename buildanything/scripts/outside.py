@@ -168,9 +168,22 @@ Report ONLY concrete blocking faults, broken assumptions, hidden edge cases, wro
 requirements. For each: state the exact failing case/input, what breaks, and the concrete fix (or better alternative).
 At most 10, worst first. "No blocking faults found" is an acceptable answer."""
 
+PANEL_RESEARCH = """You are one independent senior researcher on a blind web-verification panel. REQUEST.md is the goal;
+any attached files (e.g., ONLINE_RESEARCH.md, PLAN.md) hold current claims, papers, APIs, or part choices. Read only; change nothing; run nothing.
+Perform targeted live web searches to verify external facts, papers, library/simulator APIs, datasheets, and SOTA alternatives:
+1. Fact-check the key cited papers, benchmarks, API contracts, and hardware specs — report exact live URLs and whether each is Confirmed, Contradicted, Stale, or Not Found.
+2. Identify any stronger, simpler, or better-proven alternatives from live documentation or papers (with exact URLs and concrete trade-offs).
+3. Flag any unverified assumptions or missing citations.
+Never fabricate URLs or cite from memory. Do not name your model or vendor."""
+
 PANEL_WEB_NOTE = (
-    "\nYou may use web search/fetch independently to verify external specs, datasheets, APIs, "
-    "library versions, or current practices. Cite exact URLs/sources for any external numbers or claims; never fabricate citations."
+    "\n\nREQUIRED — External Verification (Live Web): "
+    "Use your live web search/fetch tool to run 2-3 targeted lookups on the riskiest external claims, "
+    "APIs, simulator/library behaviors, hardware datasheets, or cited papers in the files. "
+    "End your response with a `## External Verification (Live Web)` section listing for each item: "
+    "`Claim/Paper -> Exact Live URL -> Confirmed / Contradicted / Stale / Not Found` (with key numbers/quotes). "
+    "Never fabricate URLs or cite from memory; if the task is 100% self-contained with zero external claims, "
+    "write `No external claims required live web lookup.`"
 )
 
 # Default panel loaded from models.json (see load_models())
@@ -315,11 +328,21 @@ def panel(args):
     experts = args.experts or list(dict.fromkeys(DEFAULT_PANEL))
     rounds = int(getattr(args, "rounds", 1) or 1)
     web = bool(getattr(args, "web", True))
-    mode = "critique" if args.files else "propose"
+    req_mode = str(getattr(args, "mode", "auto") or "auto")
+    mode = ("critique" if args.files else "propose") if req_mode == "auto" else req_mode
+    if mode == "critique" and not args.files:
+        print("--mode critique requires --files.", file=sys.stderr)
+        return 1
+    if mode == "research" and not web:
+        print("--mode research requires live web search (cannot combine with --no-web).", file=sys.stderr)
+        return 1
     if rounds == 2 and mode != "propose":
         print("--rounds 2 applies only to propose mode (omit --files).", file=sys.stderr)
         return 1
-    prompt = (PANEL_CRITIQUE if args.files else PANEL_PROPOSE) + (PANEL_WEB_NOTE if web else "")
+    if mode == "research":
+        prompt = PANEL_RESEARCH
+    else:
+        prompt = (PANEL_CRITIQUE if mode == "critique" else PANEL_PROPOSE) + (PANEL_WEB_NOTE if web else "")
     redteam_prompt = PANEL_REDTEAM + (PANEL_WEB_NOTE if web else "")
     files = [args.request, *args.files]
     out_path = Path(args.out)
@@ -420,6 +443,7 @@ def main():
     p.add_argument("--cases"); p.add_argument("--plan"); p.add_argument("--tests", nargs="+", default=[])
     p.add_argument("--experts", nargs="+", default=[], help="Panelist specs for `panel` (default from models.json)")
     p.add_argument("--rounds", type=int, choices=[1, 2], default=1, help="Panel rounds: 1 (default) or 2 (propose -> blind cross-red-team for major architectural forks)")
+    p.add_argument("--mode", choices=["auto", "propose", "critique", "research"], default="auto", help="Panel mode: auto (default: propose without --files, critique with --files), or explicit propose/critique/research")
     p.add_argument("--no-web", action="store_true", help="Disable live web search/fetch for `panel` experts (enabled by default for `panel`).")
     argv = sys.argv[1:]
     command = argv[argv.index("--") + 1:] if "--" in argv else []
